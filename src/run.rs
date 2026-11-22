@@ -173,16 +173,35 @@ pub fn global_placement(log: &mut Log, d: &Design, args: &[String], threads: Thr
                 }
             }
             let iter = match (o.routability, td, router) {
-                (Some(_), Some(_), _) => return refuse("-routability_driven with -timing_driven is not modelled"),
+                (Some(route_vars), Some(_), Some(_)) if !route_vars.use_rudy => {
+                    // once the global router has routed (routability's passes), the reference's
+                    // `findResizeSlacks` takes its parasitics from the global routes
+                    // (`haveRoutes`) and repair_design builds each net from its route
+                    // (`makeBufferedNetGroute`); the placer's router does not hand its routes on
+                    return refuse("-routability_use_grt with -timing_driven is not modelled (the resizer then reads the global routes)");
+                }
+                (Some(route_vars), Some(state), Some(router)) => {
+                    // both modes on one database: the routability state holds the router and
+                    // the placer's instances, the timing-driven passes borrow them from it
+                    let mut rb = RouteBase::new(route_vars);
+                    nb.route_base_init(&mut rb);
+                    let mut r = nesterov::Routability { rb, router, common: &mut c };
+                    let mut t = nesterov::TimingDriven { state, router: None, common: None, design: d.clone(), pad_right: vars.pad_right };
+                    let iter = nesterov::do_nesterov_place(log, d, &mut nb, Some(&mut r), Some(&mut t))?;
+                    let design = t.design;
+                    let locations = nesterov::placed_locations(&c, &nb);
+                    let io = nesterov::io_pin_writes(&mut nb, log);
+                    return Ok(Outcome::PlacedEdited(c, bases, locations, iter, io, Box::new(design)));
+                }
                 (Some(vars), None, Some(router)) => {
                     // `RouteBase` is built with the placer; RUDY's router on its first pass
                     let mut rb = RouteBase::new(vars);
                     nb.route_base_init(&mut rb);
-                    let mut r = nesterov::Routability { rb, router, common: &c };
+                    let mut r = nesterov::Routability { rb, router, common: &mut c };
                     nesterov::do_nesterov_place(log, d, &mut nb, Some(&mut r), None)?
                 }
                 (None, Some(state), Some(router)) => {
-                    let mut t = nesterov::TimingDriven { state, router, common: &mut c, design: d.clone(), pad_right: vars.pad_right };
+                    let mut t = nesterov::TimingDriven { state, router: Some(router), common: Some(&mut c), design: d.clone(), pad_right: vars.pad_right };
                     let iter = nesterov::do_nesterov_place(log, d, &mut nb, None, Some(&mut t))?;
                     let design = t.design;
                     let locations = nesterov::placed_locations(&c, &nb);

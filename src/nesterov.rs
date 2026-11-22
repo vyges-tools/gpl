@@ -3250,8 +3250,10 @@ impl Nesterov {
 /// resizer), the placer's instances it extends, and the design as it stands.
 pub struct TimingDriven<'a> {
     pub state: crate::timing_driven::TdState,
-    pub router: &'a mut dyn Router,
-    pub common: &'a mut Common,
+    /// The resizer session and the placer's instances; `None` with routability-driven placement,
+    /// whose state holds the same ones (one database, one placer).
+    pub router: Option<&'a mut dyn Router>,
+    pub common: Option<&'a mut Common>,
     pub design: Design,
     pub pad_right: i32,
 }
@@ -3380,8 +3382,9 @@ impl Nesterov {
                     // made): every box the database's, unpadded
                     let gi = self.gcells.len();
                     self.gcells.push(GCell { inst: Some(ck), macro_: inst.macro_, lx: b.lx, ly: b.ly, ux: b.ux, uy: b.uy, dlx: b.lx, dly: b.ly, dux: b.ux, duy: b.uy, ..GCell::default() });
-                    if self.min_rc_cell_size.len() < self.gcells.len() {
-                        self.min_rc_cell_size.resize(self.gcells.len(), (0, 0));
+                    // `NesterovBaseCommon::createCbkGCell`: the min-RC size is the new cell's box
+                    if self.min_rc_cell_size.len() + 1 == self.gcells.len() {
+                        self.min_rc_cell_size.push((b.ux - b.lx, b.uy - b.ly));
                     }
                     let nb = match group {
                         None => self.nbs.iter().position(|nb| nb.group.is_none()),
@@ -3694,21 +3697,26 @@ impl Nesterov {
     /// the weights; then each region's new cells set up, its target density from the area the
     /// resizer added (GPL-0107..0110) and the minimum-HPWL snapshot moved here when overflow is
     /// at most 0.25. A virtual iteration (the resizer's changes rolled back) is refused.
-    fn run_timing_driven(&mut self, log: &mut Log, d: &Design, td: &mut TimingDriven<'_>, iter: i32, td_count: &mut i32, td_delta: &mut i64) -> Res<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn run_timing_driven(&mut self, log: &mut Log, d: &Design, td: &mut TimingDriven<'_>, route: Option<&mut Routability<'_>>, iter: i32, td_count: &mut i32, td_delta: &mut i64) -> Res<()> {
         if !td.state.enabled || !td.state.is_overflow_trigger(self.average_overflow_unscaled) {
             return Ok(());
         }
+        let (router, common, rb): (&mut dyn Router, &mut Common, Option<&mut RouteBase>) = match route {
+            Some(r) => (&mut *r.router, &mut *r.common, Some(&mut r.rb)),
+            None => (td.router.as_deref_mut().expect("timing-driven placement alone holds its own router"), td.common.as_deref_mut().expect("timing-driven placement alone holds its own instances"), None),
+        };
         let virtual_td = self.average_overflow_unscaled > td.state.keep_resize_below_overflow;
         if virtual_td {
             return refuse("a virtual timing-driven iteration (the resizer's changes rolled back) is not modelled");
         }
         // `updateDb`: the instances go with each resizer call below; the IO pins here
         let io = io_pin_writes(self, log);
-        td.router.write_io_pins(log, &io)?;
+        router.write_io_pins(log, &io)?;
         // `ClockBase::executeVirtualCts` on the database's locations (`updateDb` first)
         if let Some(fraction) = td.state.virtual_cts {
-            let locations = placed_locations(td.common, self);
-            if td.router.virtual_cts(log, &locations, fraction)? {
+            let locations = placed_locations(common, self);
+            if router.virtual_cts(log, &locations, fraction)? {
                 td.state.virtual_cts_count += 1;
                 log.info("GPL", 164, format!("Virtual CTS iteration {}, overflow: {:.3}.", td.state.virtual_cts_count, self.average_overflow_unscaled));
             }
@@ -3721,15 +3729,23 @@ impl Nesterov {
         // the regions' INSTANCE cells (fillers and IO pins are not the repair's)
         let nb_before: usize = self.nbs.iter().map(|nb| nb.cells.iter().filter(|&&gi| self.gcells[gi].is_instance()).count()).sum();
         let repair = td.state.counter == td.state.overflows.len() as i32 && td.state.repair_timing;
-        let locations = placed_locations(td.common, self);
-        let report = td.router.find_resize_slacks(log, &locations, repair, td.state.repair_tns_end_percent)?;
+        let locations = placed_locations(common, self);
+        let report = router.find_resize_slacks(log, &locations, repair, td.state.repair_tns_end_percent)?;
         for l in &report.lines {
             log.relay(l);
         }
-        let absorbed = self.absorb_netlist(log, &td.design, &report.design, &report, td.common, td.pad_right)?;
+        let absorbed = self.absorb_netlist(log, &td.design, &report.design, &report, common, td.pad_right)?;
         td.design = report.design;
-        let proceed = self.timing_weights(log, &report.slacks, td.common, &td.design, &td.state);
-        let _ = d;
+        let proceed = self.timing_weights(log, &report.slacks, common, &td.design, &td.state);
+        // `routability_need` stays up until routability's last pass; only after it does a pass
+        // keep routability's inflation and inflate its own new cells (before their state is set
+        // up). A virtual pass is refused above, so `!virtual_td` holds here.
+        let retained_inflation = self.o.routability.is_some() && !self.routability_need;
+        // nothing to inflate without new cells, or in a block with no nets
+        if retained_inflation && !absorbed.new_cells.is_empty() && !td.design.nets.is_empty() {
+            let rb = rb.expect("routability-driven placement holds its route base");
+            self.inflate_new_cells(log, d, rb, &mut *router, common, &absorbed.new_cells)?;
+        }
         self.nbs[0].reprint_header = true;
         *td_count += 1;
         let nbc_delta = absorbed.created - absorbed.deleted;
@@ -3744,22 +3760,32 @@ impl Nesterov {
         for b in 0..self.nbs.len() {
             let cells: Vec<usize> = absorbed.new_cells.iter().filter(|x| x.0 == b).map(|x| x.1).collect();
             self.update_gcell_state(b, &cells);
+            let previous_area = nesterov_insts_area(&self.nbs[b]);
+            if retained_inflation {
+                // the inflation needs the region's live area, not the repair's delta
+                self.update_timing_driven_density(log, d, b)?;
+            } else {
+                let nb = &self.nbs[b];
+                let density = (delta_area + nesterov_insts_area(nb) + nb.total_filler_area) as f32 / nb.white_space_area as f32;
+                self.set_target_density(b, density);
+                let nb = &mut self.nbs[b];
+                nb.movable_area = (nb.target_density * nb.white_space_area as f32) as i64;
+            }
             let nb = &self.nbs[b];
-            let density = (delta_area + nesterov_insts_area(nb) + nb.total_filler_area) as f32 / nb.white_space_area as f32;
-            self.set_target_density(b, density);
-            let nb = &mut self.nbs[b];
-            nb.movable_area = (nb.target_density * nb.white_space_area as f32) as i64;
             let microns = dbu_area(d, delta_area as f64) as f32;
-            let pct = (delta_area as f32 / nesterov_insts_area(nb) as f32) * 100.0f32;
+            let base = if retained_inflation { previous_area } else { nesterov_insts_area(nb) };
+            let pct = (delta_area as f32 / base as f32) * 100.0f32;
             log.info("GPL", 107, format!("Timing-driven: repair_design delta area: {microns:.3} um^2 ({pct:+.2}%)"));
             let gpct = if nbc_before > 0 { (nbc_delta as f32 / nbc_before as f32) * 100.0f32 } else { 0.0 };
             log.info("GPL", 108, format!("Timing-driven: repair_design, gpl delta gcells: {nbc_delta} ({gpct:+.2}%)"));
             log.info("GPL", 109, format!("Timing-driven: repair_design, gcells created: {created}, deleted: {}", absorbed.deleted));
             log.info("GPL", 110, format!("Timing-driven: new target density: {}", crate::timing_driven::fmt_float(nb.target_density)));
-            delta_area = 0;
-            created = 0;
-            self.update_areas(b);
-            update_density_size(&mut self.gcells, &self.nbs[b]);
+            if !retained_inflation {
+                delta_area = 0;
+                created = 0;
+                self.update_areas(b);
+                update_density_size(&mut self.gcells, &self.nbs[b]);
+            }
             // #12068 (in the f11b4276 pin): the repaired netlist starts the divergence tests over,
             // its HPWL the previous one
             let hpwl = self.hpwl();
@@ -3806,6 +3832,30 @@ fn set_size(g: &mut GCell, dx: i32, dy: i32) {
     g.uy = cy + dy / 2;
 }
 
+/// `RouteBase::inflateCell` with an area limit (late inflation of a timing-driven pass's new
+/// cells): the ratio bounded so the cell grows by at most `area_limit`, each side scaled by its
+/// square root (in double) and rounded DOWN to an even size; nothing when the cell or the limit is
+/// empty, the ratio is not finite or at most 1, or the even rounding would shrink a side, add
+/// nothing or overrun the limit. Returns the area added. (Ordinary routability inflation rounds to
+/// nearest and has no limit; that is the other arm, in `routability`.)
+fn inflate_cell_limited(g: &mut GCell, ratio: f32, area_limit: i64) -> i64 {
+    let (old_width, old_height) = (g.dx(), g.dy());
+    let old_area = i64::from(old_width) * i64::from(old_height);
+    if old_area <= 0 || area_limit <= 0 || !ratio.is_finite() || ratio <= 1.0 {
+        return 0;
+    }
+    let bounded_ratio = f64::from(ratio).min(1.0 + area_limit as f64 / old_area as f64);
+    let scale = bounded_ratio.sqrt();
+    let width = 2 * ((f64::from(old_width) * scale / 2.0) as i32);
+    let height = 2 * ((f64::from(old_height) * scale / 2.0) as i32);
+    let delta = i64::from(width) * i64::from(height) - old_area;
+    if width < old_width || height < old_height || delta <= 0 || delta > area_limit {
+        return 0;
+    }
+    set_size(g, width, height);
+    i64::from(g.dx()) * i64::from(g.dy()) - old_area
+}
+
 /// `percentDiff`: the relative change in percent, 0 from 0.
 fn percent_diff(old: f64, new: f64) -> f64 {
     if old == 0.0 {
@@ -3826,6 +3876,130 @@ impl Nesterov {
         let area = self.nbs.iter().map(nesterov_insts_area).sum();
         rb.init(self.nbs.len(), area);
         self.min_rc_cell_size = vec![(0, 0); self.gcells.len()];
+    }
+
+    /// `GCell::getInflationArea`: a cell's area above its instances' own (the instance boxes carry
+    /// the master, the padding and the pin-density extension; a cluster's is their bounding box),
+    /// at least 0; a filler has none.
+    fn gcell_inflation_area(&self, c: &Common, gi: usize) -> i64 {
+        let g = &self.gcells[gi];
+        let Some(first) = g.inst else { return 0 };
+        let physical = if g.members.len() > 1 {
+            let (mut lx, mut ly, mut ux, mut uy) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+            for &k in &g.members {
+                let i = &c.insts[k];
+                lx = lx.min(i.lx);
+                ly = ly.min(i.ly);
+                ux = ux.max(i.ux);
+                uy = uy.max(i.uy);
+            }
+            i64::from(ux - lx) * i64::from(uy - ly)
+        } else {
+            i64::from(c.insts[first].dx()) * i64::from(c.insts[first].dy())
+        };
+        (i64::from(g.dx()) * i64::from(g.dy()) - physical).max(0)
+    }
+
+    /// `NesterovBase::getInflationArea`: the region's standard cells' inflation area, plus each
+    /// macro's scaled by the target density (`std::round` of the float product).
+    fn nb_inflation_area(&self, c: &Common, b: usize) -> i64 {
+        let nb = &self.nbs[b];
+        let mut area = 0i64;
+        for &gi in &nb.cells {
+            if self.is_std_instance(gi) {
+                area += self.gcell_inflation_area(c, gi);
+            } else if self.gcells[gi].is_instance() && self.gcells[gi].macro_ {
+                area += (self.gcell_inflation_area(c, gi) as f32 * nb.target_density).round() as i64;
+            }
+        }
+        area
+    }
+
+    /// `RouteBase::inflateNewCells` (timing-driven placement after routability has finished): the
+    /// cells this pass's repair made, grown by their tile's congestion so the routability the run
+    /// already bought is not given back by the buffers. RUDY measured anew; the budget is the
+    /// routability total less the inflation still standing (live geometry, not the per-pass
+    /// charges); per region, the room under the routability maximum density beside the standard
+    /// cells and fillers, at most that budget and at most the fillers' area (never raise the
+    /// repaired design's density). Each new single-instance standard cell, in the region's order,
+    /// on an actionable tile with a finite inflation ratio above 1, is grown (`inflateCell` with
+    /// the area limit); the area added is paid for by whole fillers, rounded up. Returns the total
+    /// added (the caller skips the call without new cells or nets). The reference also skips a
+    /// cell whose last size change was routability's; a cell this pass made has had no
+    /// routability change yet, so that test never fires here.
+    fn inflate_new_cells(&mut self, log: &mut Log, d: &Design, rb: &mut RouteBase, router: &mut dyn Router, c: &Common, new_cells: &[(usize, usize)]) -> Res<i64> {
+        let (locations, centres) = (placed_locations(c, self), self.std_centres());
+        rb.calculate_rudy_tiles(log, router, &locations, &centres)?;
+        let mut total_added = 0i64;
+        let mut live_inflation = 0i64;
+        for b in 0..self.nbs.len() {
+            live_inflation += self.nb_inflation_area(c, b);
+        }
+        let budget = (rb.original_movable_area as f64 * f64::from(rb.vars.max_inflation_total)) as i64;
+        let mut remaining_budget = (budget - live_inflation).max(0);
+        let is_new: std::collections::HashSet<usize> = new_cells.iter().map(|&(_, gi)| gi).collect();
+        for b in 0..self.nbs.len() {
+            // the cached areas are still the design before the repair: measured here
+            let mut standard_cell_area = 0i64;
+            for &gi in &self.nbs[b].cells {
+                if self.is_std_instance(gi) {
+                    standard_cell_area += i64::from(self.gcells[gi].dx()) * i64::from(self.gcells[gi].dy());
+                }
+            }
+            let nb = &self.nbs[b];
+            let available_area = nb.white_space_area - nb.macro_insts_area;
+            let room = (f64::from(rb.vars.max_density) * available_area as f64) as i64 - standard_cell_area - nb.total_filler_area;
+            let filler_area = i64::from(nb.filler_dx) * i64::from(nb.filler_dy);
+            let removable_area = filler_area * nb.fillers as i64;
+            let mut available = room.max(0).min(remaining_budget).min(removable_area);
+            let mut added = 0i64;
+            for k in 0..self.nbs[b].cells.len() {
+                let gi = self.nbs[b].cells[k];
+                if !self.is_std_instance(gi) || !self.gcells[gi].members.is_empty() || !is_new.contains(&gi) {
+                    continue;
+                }
+                let Some((actionable, ratio)) = rb.inflation_ratio_at(self.gcells[gi].d_cx(), self.gcells[gi].d_cy()) else { continue };
+                if !actionable || !ratio.is_finite() || ratio <= 1.0 || available == 0 {
+                    continue;
+                }
+                let delta = inflate_cell_limited(&mut self.gcells[gi], ratio, available);
+                available -= delta;
+                added += delta;
+            }
+            if added > 0 {
+                let fillers = (added + filler_area - 1) / filler_area;
+                self.cut_filler_cells(log, d, b, fillers * filler_area);
+            }
+            remaining_budget -= added;
+            total_added += added;
+            let group = self.nbs[b].group.as_ref().map(|g| format!(" in group {g}")).unwrap_or_default();
+            log.debug("GPL", "timing", 1, || format!("Timing-driven: new-cell congestion inflation: {:.3} um^2{group}.", dbu_area(d, added as f64)));
+        }
+        Ok(total_added)
+    }
+
+    /// `NesterovBase::updateTimingDrivenDensity` (a timing-driven pass that kept routability's
+    /// inflation): the areas measured, the target density solved from `D * whitespace = std +
+    /// fillers + D * macros` (the float division of the reference), the movable area the region's
+    /// instances plus fillers, the density sizes. With no space beside the macros the density
+    /// stands, unless cells or fillers still need room (GPL-0334).
+    fn update_timing_driven_density(&mut self, log: &mut Log, d: &Design, b: usize) -> Res<()> {
+        self.update_areas(b);
+        let nb = &self.nbs[b];
+        let available_area = nb.white_space_area - nb.macro_insts_area;
+        if available_area <= 0 {
+            if available_area < 0 || nb.std_insts_area != 0 || nb.total_filler_area != 0 {
+                let region = nb.group.clone().unwrap_or_else(|| "top-level".to_string());
+                return log.error("GPL", 334, format!("Cannot update timing-driven density in region '{region}': non-macro available area is {:.3} um^2, standard-cell area is {:.3} um^2, and filler area is {:.3} um^2.", dbu_area(d, available_area as f64), dbu_area(d, nb.std_insts_area as f64), dbu_area(d, nb.total_filler_area as f64)));
+            }
+        } else {
+            let density = (nb.std_insts_area + nb.total_filler_area) as f32 / available_area as f32;
+            self.set_target_density(b, density);
+        }
+        let nb = &mut self.nbs[b];
+        nb.movable_area = nesterov_insts_area(nb) + nb.total_filler_area;
+        update_density_size(&mut self.gcells, &self.nbs[b]);
+        Ok(())
     }
 
     /// `updateMinRcCellSize`: each standard instance cell's size now.
@@ -4381,7 +4555,8 @@ pub fn unlock_all(np: &mut Nesterov, c: &mut Common) {
 pub struct Routability<'a> {
     pub rb: RouteBase,
     pub router: &'a mut dyn Router,
-    pub common: &'a Common,
+    /// Mutable: with timing-driven placement too, the resizer's new instances join it.
+    pub common: &'a mut Common,
 }
 
 /// `NesterovPlace::DivergeAction`: what the loop does after the divergence test.
@@ -4488,7 +4663,10 @@ fn resume_nesterov_place(log: &mut Log, d: &Design, np: &mut Nesterov, start_ite
     log.info("GPL", 84, "---- Execute Nesterov Global Placement.");
     // `Replace::doNesterovPlace`: in timing-driven mode, `Resizer::resizeSlackPreamble` next
     if let Some(t) = td.as_mut() {
-        t.router.resize_slack_preamble(log)?;
+        match route.as_mut() {
+            Some(r) => r.router.resize_slack_preamble(log)?,
+            None => t.router.as_deref_mut().expect("timing-driven placement alone holds its own router").resize_slack_preamble(log)?,
+        }
     }
     // diverged in `init`: the loop is skipped
     if np.num_region_diverged > 0 {
@@ -4555,7 +4733,7 @@ fn resume_nesterov_place(log: &mut Log, d: &Design, np: &mut Nesterov, start_ite
         // `runTimingDriven`, outside a routability iteration
         if let Some(t) = td.as_mut() {
             if !routability_gpl_iter || !routability {
-                np.run_timing_driven(log, d, t, iter, &mut td_count, &mut td_delta)?;
+                np.run_timing_driven(log, d, t, route.as_deref_mut(), iter, &mut td_count, &mut td_delta)?;
             }
         }
         match np.np_is_diverged(log, d, &mut snaps, &mut cur_a, route.as_deref_mut()) {
@@ -4937,6 +5115,32 @@ mod tests {
         let mut g = GCell { lx: 0, ly: 0, ux: 10, uy: 4, ..GCell::default() };
         set_size(&mut g, 7, 5);
         assert_eq!((g.lx, g.ly, g.ux, g.uy), (2, 0, 8, 4));
+    }
+
+    /// Rule (`RouteBase::inflateCell` with an area limit, the late inflation of a timing-driven
+    /// pass's new cells after routability has ended): the ratio is capped at 1 + limit / area, each
+    /// side scaled by its square root and rounded DOWN to an even size (not to nearest, as ordinary
+    /// routability inflation is); a side that would shrink, no gain, or a gain over the limit
+    /// leaves the cell alone and adds 0.
+    #[test]
+    fn late_inflation_rounds_down_to_even_within_the_limit() {
+        // 10 x 4, ratio 2 unlimited by a large budget: sqrt 2 -> 14.14 -> 14, 5.65 -> 4
+        let mut g = GCell { lx: 0, ly: 0, ux: 10, uy: 4, ..GCell::default() };
+        assert_eq!(inflate_cell_limited(&mut g, 2.0, 1_000), 14 * 4 - 40);
+        assert_eq!((g.dx(), g.dy()), (14, 4));
+        // the cap: 1 + 20 / 40 = 1.5 -> 12.24 -> 12, 4.89 -> 4: +8, within 20
+        let mut g = GCell { lx: 0, ly: 0, ux: 10, uy: 4, ..GCell::default() };
+        assert_eq!(inflate_cell_limited(&mut g, 3.0, 20), 12 * 4 - 40);
+        // a limit too small for one even step: no change
+        let mut g = GCell { lx: 0, ly: 0, ux: 10, uy: 4, ..GCell::default() };
+        assert_eq!(inflate_cell_limited(&mut g, 3.0, 4), 0);
+        assert_eq!((g.dx(), g.dy()), (10, 4));
+        // an odd side rounds down below itself: refused (7 * 1.1 = 7.7 -> 6 < 7)
+        let mut g = GCell { lx: 0, ly: 0, ux: 7, uy: 8, ..GCell::default() };
+        assert_eq!(inflate_cell_limited(&mut g, 1.21, 1_000), 0);
+        // ratio at most 1, or not finite: nothing
+        assert_eq!(inflate_cell_limited(&mut GCell { ux: 10, uy: 4, ..GCell::default() }, 1.0, 1_000), 0);
+        assert_eq!(inflate_cell_limited(&mut GCell { ux: 10, uy: 4, ..GCell::default() }, f32::NAN, 1_000), 0);
     }
 
     /// Rule (`%.4g`): the exponent comes from the rounded `%e` form; 1e30 prints as `1e+30`.

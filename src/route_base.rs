@@ -367,6 +367,12 @@ impl RouteBase {
         self.tile_at(x, y).map(|i| self.tiles[i].inflated_ratio)
     }
 
+    /// The tile under a density centre (`getTile`), if there is one: whether the placer can act on
+    /// it and its inflation ratio (`Tile::inflationRatio`, this pass's, not the inflated one).
+    pub fn inflation_ratio_at(&self, x: i32, y: i32) -> Option<(bool, f32)> {
+        self.tile_at(x, y).map(|i| (self.tiles[i].actionable, self.tiles[i].inflation_ratio))
+    }
+
     /// `set inflated ratio`: each tile's inflation ratio when above 1, else 1.
     pub fn set_inflated_ratios(&mut self) {
         for t in self.tiles.iter_mut() {

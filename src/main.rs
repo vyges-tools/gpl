@@ -428,7 +428,8 @@ MODELLED:
   all in the reference's own operation order; region groups each their own Nesterov region
   (GPL-1016); placement clusters; -incremental; -place_ios; -routability_driven (RUDY or
   -routability_use_grt); -timing_driven (the resizer's repair at each overflow, net
-  reweighting) and -virtual_cts. Refused: -enable_routing_congestion.
+  reweighting) and -virtual_cts; -routability_driven (RUDY) with -timing_driven. Refused:
+  -enable_routing_congestion; -routability_use_grt with -timing_driven.
 
 OPTIONS:
   -o FILE               write the JSON report to FILE instead of stdout
@@ -465,7 +466,7 @@ const DESCRIBE: &str = r#"{
   "provenance_limitations": [
     "input_hash covers the argument vector, not the content of the job file or of the design files it names.",
     "status is one of placed, vacuous, refused or error. placed means the command ran to the end: the initial placement (and, unless -skip_nesterov_place, the Nesterov placement to the target overflow) written to the database. The declared assertion passes on placed only. Exit status is 0 for placed, 2 for vacuous and for error, 3 for refused.",
-    "Modelled: the placer's construction, the initial placement and the Nesterov placement (fillers, the pre-placement perturbation, the bin grid, the DCT density field, the weighted-average wirelength gradient, the accelerated descent with back-tracking, the divergence revert) over the top level and every region group, incremental placement, placement clusters, routability-driven placement (RUDY or the global router: cell inflation, filler removal, net reweighting, the revert to the best pass), timing-driven placement (the resizer's repair at each reweight overflow, the worst-slack net reweighting, -virtual_cts) and concurrent IO placement (-place_ios), each bit-exact against the reference: every progress row and every iteration's state. Refused rather than guessed: -enable_routing_congestion."
+    "Modelled: the placer's construction, the initial placement and the Nesterov placement (fillers, the pre-placement perturbation, the bin grid, the DCT density field, the weighted-average wirelength gradient, the accelerated descent with back-tracking, the divergence revert) over the top level and every region group, incremental placement, placement clusters, routability-driven placement (RUDY or the global router: cell inflation, filler removal, net reweighting, the revert to the best pass), timing-driven placement (the resizer's repair at each reweight overflow, the worst-slack net reweighting, -virtual_cts) and concurrent IO placement (-place_ios), and routability-driven (RUDY) together with timing-driven placement (a pass after routability has ended keeps its inflation and inflates the new cells), each bit-exact against the reference: every progress row and every iteration's state. Refused rather than guessed: -enable_routing_congestion; -routability_use_grt with -timing_driven."
   ],
   "invocation": {
     "args_template": ["global_placement", "{job}"],
