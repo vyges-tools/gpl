@@ -783,16 +783,61 @@ pub struct Nesterov {
     min_rc_cell_size: Vec<(i32, i32)>,
     /// `-place_ios`: each port's pin (`dbToNb(bterm)`), by port name.
     port_gpin: std::collections::HashMap<String, usize>,
-    /// Each pin's identity — an instance's terminal (instance name, terminal order) or a port —
-    /// what a netlist edit's re-read finds it by (`fixPointers`).
+    /// Each pin's identity — an instance's terminal or a port — what a netlist edit's re-read
+    /// finds it by (`fixPointers`).
     pin_keys: Vec<PinKey>,
+    /// The terminal names [`PinKey`] refers to.
+    terms: TermNames,
 }
 
 /// A pin's identity across netlist edits.
+///
+/// 🔑 A terminal is its instance and its NAME, not its place among the instance's terminals: a
+/// master swap keeps each `dbITerm`, matches it to the new master's terminal by name and then
+/// sorts the instance's terminals in the new master's order (`dbInst::swapMaster`). By place, a
+/// resized cell whose masters list their pins differently had its pins exchanged — a supply
+/// terminal taken for a signal pin.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PinKey {
-    Inst(String, usize),
+    /// The instance (its index in the design as it stands, [`GONE`] once it is removed) and the
+    /// terminal's name ([`TermNames`]).
+    Inst(u32, u32),
     Port(String),
+}
+
+/// The instance of a [`PinKey`] whose instance was removed.
+const GONE: u32 = u32::MAX;
+
+/// Terminal names, each held once (a library's masters have few between them).
+#[derive(Debug, Clone, Default)]
+struct TermNames(HashMap<String, u32>);
+
+impl TermNames {
+    fn id(&mut self, name: &str) -> u32 {
+        if let Some(&i) = self.0.get(name) {
+            return i;
+        }
+        let i = self.0.len() as u32;
+        self.0.insert(name.to_string(), i);
+        i
+    }
+}
+
+/// `fixPointers`' terminal map over the instances' pins: (instance, terminal name) to pin, after
+/// `keys` are moved from the old design's instances to the new design's (`to_new`).
+fn rekey_pins(keys: &mut [PinKey], to_new: &[u32]) -> HashMap<(u32, u32), usize> {
+    let mut ix = HashMap::with_capacity(keys.len());
+    for (p, key) in keys.iter_mut().enumerate() {
+        if let PinKey::Inst(i, t) = key {
+            if *i != GONE {
+                *i = to_new[*i as usize];
+            }
+            if *i != GONE {
+                ix.insert((*i, *t), p);
+            }
+        }
+    }
+    ix
 }
 
 /// A float point vector's FNV-1a (x then y, each little-endian) — the reference probe's.
@@ -924,12 +969,14 @@ pub fn init_nesterov_place(log: &mut Log, d: &Design, c: &mut Common, ip: &mut I
         min_rc_cell_size: vec![],
         port_gpin: std::collections::HashMap::new(),
         pin_keys: Vec::new(),
+        terms: TermNames::default(),
     };
     // the pins in `PlacerBaseCommon`'s order: each net's terminals, then its ports
     for (n, &(k, _)) in c.nets.iter().enumerate() {
         let net = &d.nets[k];
         for t in &net.iterms {
-            np.pin_keys.push(PinKey::Inst(d.insts[t.inst].name.clone(), t.order));
+            let term = np.terms.id(&t.mterm);
+            np.pin_keys.push(PinKey::Inst(t.inst as u32, term));
         }
         if ip.net_pins[n].len() == net.iterms.len() + net.bterms.len() {
             for b in &net.bterms {
@@ -3285,6 +3332,37 @@ fn create_cbk_gcell_gone(m: &crate::timing_driven::EventMaster, pad_left: i32, p
     Some((inst, crate::placer_base::Rect { lx: 0, ly: 0, ux: m.width, uy: m.height }))
 }
 
+/// Where each common cell is: its region and its slot in it, or its place among a region's removed
+/// fillers (`db_inst_to_nb_index_`, the cells' handles).
+struct CellSlots {
+    cells: Vec<Option<(usize, usize)>>,
+    fillers: HashMap<usize, (usize, usize)>,
+}
+
+impl CellSlots {
+    fn of(nbs: &[Nb], cells: usize) -> CellSlots {
+        let mut s = CellSlots { cells: vec![None; cells], fillers: HashMap::new() };
+        for (b, nb) in nbs.iter().enumerate() {
+            for (i, &g) in nb.cells.iter().enumerate() {
+                s.cells[g] = Some((b, i));
+            }
+            for (k, f) in nb.removed_fillers.iter().enumerate() {
+                s.fillers.insert(f.cell, (b, k));
+            }
+        }
+        s
+    }
+
+    /// `VYGES_GPL_CHECK_ABSORB`: the slots kept through the edits are those of the regions.
+    fn check(&self, nbs: &[Nb]) {
+        if std::env::var_os("VYGES_GPL_CHECK_ABSORB").is_some() {
+            let fresh = CellSlots::of(nbs, self.cells.len());
+            assert!(fresh.cells == self.cells && fresh.fillers == self.fillers, "absorb_netlist: the kept cell slots differ from the regions'");
+            eprintln!("VYGABSORB|{} cells|{} removed fillers|same", self.cells.len(), self.fillers.len());
+        }
+    }
+}
+
 /// What a netlist edit added: each new instance cell and the region it joins; the cells created
 /// and deleted; the area they added (`delta_area_`).
 struct Absorbed {
@@ -3309,17 +3387,24 @@ impl Nesterov {
         let old_names: std::collections::HashSet<&str> = old.insts.iter().map(|x| x.name.as_str()).collect();
         let destroyed: std::collections::HashSet<&str> = events.iter().filter_map(|e| e.strip_prefix("inst_destroy|")).collect();
         let swapped: std::collections::HashSet<&str> = events.iter().filter_map(|e| e.strip_prefix("swap_after|")).filter_map(|e| e.split('|').next()).collect();
-        // each instance cell by its instance's name (`db_inst_to_nbc_index_map_`)
-        let mut cell_of: HashMap<String, usize> = HashMap::new();
+        // each instance cell by its instance's name (`db_inst_to_nbc_index_map_`), and back
+        let mut cell_of: HashMap<&str, usize> = HashMap::new();
+        let mut cell_name: Vec<Option<&str>> = vec![None; self.gcells.len()];
         for (gi, g) in self.gcells.iter().enumerate() {
             let Some(k) = g.inst else { continue };
             let Some(db) = c.insts[k].db else { continue };
-            let name = &old.insts[db].name;
+            let name = old.insts[db].name.as_str();
             if !g.members.is_empty() && g.members.iter().any(|&m| c.insts[m].db.is_some_and(|d| destroyed.contains(old.insts[d].name.as_str()))) {
                 return refuse(format!("{name}: a cluster member the resizer removed is not modelled"));
             }
-            cell_of.insert(name.clone(), gi);
+            cell_of.insert(name, gi);
+            cell_name[gi] = Some(name);
         }
+        let mut slots = CellSlots::of(&self.nbs, self.gcells.len());
+        // the pins' instances in the new design
+        let to_new: Vec<u32> = old.insts.iter().map(|x| new_ix.get(x.name.as_str()).map_or(GONE, |&n| n as u32)).collect();
+        let mut key_ix = rekey_pins(&mut self.pin_keys, &to_new);
+        let port_ix: HashMap<String, usize> = self.pin_keys.iter().enumerate().filter_map(|(i, k)| if let PinKey::Port(n) = k { Some((n.clone(), i)) } else { None }).collect();
         // each surviving instance on its index in the new design (a destroyed one loses it below)
         for i in c.insts.iter_mut() {
             let Some(k) = i.db else { continue };
@@ -3338,9 +3423,11 @@ impl Nesterov {
             return refuse("the design's nets are not the block's: net ids unaligned");
         }
         let mut net_ids: Vec<u32> = c.nets.iter().map(|e| report.net_ids_before[e.0]).collect();
+        // `db_net_to_index_map_`
+        let mut gnet_of_id: HashMap<u32, usize> = net_ids.iter().enumerate().map(|(g, &id)| (id, g)).collect();
         let new_net_of_id: HashMap<u32, usize> = report.net_ids_after.iter().enumerate().map(|(k, &id)| (id, k)).collect();
         let event_id = |f: &[&str]| f.last().and_then(|x| x.parse::<u32>().ok());
-        let mut created: Vec<(String, usize)> = Vec::new();
+        let mut created: Vec<(&str, usize)> = Vec::new();
         // the instances created in this call that are gone by its end, by their current master
         let mut gone_master: HashMap<String, String> = HashMap::new();
         for ev in events {
@@ -3392,16 +3479,20 @@ impl Nesterov {
                     };
                     let Some(b) = nb else { return refuse(format!("{name}: a new instance outside the placer's regions is not modelled")) };
                     // `NesterovBase::createCbkGCell`: appended, with every per-cell vector
+                    slots.cells.push(Some((b, self.nbs[b].cells.len())));
                     self.nbs[b].append_cell(gi);
-                    cell_of.insert(name.to_string(), gi);
-                    created.push((name.to_string(), b));
+                    cell_of.insert(name, gi);
+                    cell_name.push(Some(name));
+                    created.push((name, b));
                     out.created += 1;
                 }
                 ["inst_destroy", name] => {
                     let Some(gi) = cell_of.remove(*name) else { continue };
-                    for nb in self.nbs.iter_mut() {
-                        let Some(i) = nb.cells.iter().position(|&x| x == gi) else { continue };
-                        nb.destroy_cell(i);
+                    if let Some((b, i)) = slots.cells[gi].take() {
+                        self.nbs[b].destroy_cell(i);
+                        if let Some(&moved) = self.nbs[b].cells.get(i) {
+                            slots.cells[moved] = Some((b, i));
+                        }
                     }
                     // `NesterovBaseCommon::destroyCbkGCell`: the cell's area off `delta_area_`, the
                     // last cell swapped into its slot
@@ -3419,12 +3510,12 @@ impl Nesterov {
                         self.min_rc_cell_size.swap_remove(gi);
                     }
                     self.gcells.swap_remove(gi);
+                    slots.cells.swap_remove(gi);
+                    cell_name.swap_remove(gi);
                     if gi != last {
-                        self.renumber_cell(last, gi);
-                        for v in cell_of.values_mut() {
-                            if *v == last {
-                                *v = gi;
-                            }
+                        self.renumber_cell(last, gi, &mut slots);
+                        if let Some(n) = cell_name[gi] {
+                            cell_of.insert(n, gi);
                         }
                     }
                 }
@@ -3474,7 +3565,8 @@ impl Nesterov {
                     let Some(id) = event_id(&f) else { return refuse(format!("{name}: a net callback without its id")) };
                     // `createGNet`: a signal or clock net (a net gone again by the call's end is a
                     // resizer net: a signal)
-                    if new_net_of_id.get(&id).is_none_or(|&k| new.nets[k].signal_or_clock) && !net_ids.contains(&id) {
+                    if new_net_of_id.get(&id).is_none_or(|&k| new.nets[k].signal_or_clock) && !gnet_of_id.contains_key(&id) {
+                        gnet_of_id.insert(id, net_ids.len());
                         net_ids.push(id);
                         self.gnets.push(GNet { custom_weight: 1.0, timing_weight: 1.0, ..GNet::default() });
                         c.nets.push((usize::MAX, 0));
@@ -3483,8 +3575,11 @@ impl Nesterov {
                 ["net_destroy", name, _, _] => {
                     let Some(id) = event_id(&f) else { return refuse(format!("{name}: a net callback without its id")) };
                     // `destroyCbkGNet`: the last gnet swapped into its slot
-                    if let Some(g) = net_ids.iter().position(|&n| n == id) {
+                    if let Some(g) = gnet_of_id.remove(&id) {
                         net_ids.swap_remove(g);
+                        if let Some(&moved) = net_ids.get(g) {
+                            gnet_of_id.insert(moved, g);
+                        }
                         self.gnets.swap_remove(g);
                         c.nets.swap_remove(g);
                     }
@@ -3492,7 +3587,8 @@ impl Nesterov {
                 _ => {}
             }
         }
-        out.new_cells = created.iter().filter_map(|(n, b)| cell_of.get(n).map(|&gi| (*b, gi))).collect();
+        out.new_cells = created.iter().filter_map(|&(n, b)| cell_of.get(n).map(|&gi| (b, gi))).collect();
+        slots.check(&self.nbs);
         // nets: each gnet on its net in the new design
         let mut gnet_of_design: HashMap<usize, usize> = HashMap::new();
         for (g, id) in net_ids.iter().enumerate() {
@@ -3504,14 +3600,11 @@ impl Nesterov {
             return refuse(format!("{}: a net the resizer created without a callback is not modelled", n.1.name));
         }
         // pins: the new instances' terminals appended (`createCbkITerm`), in their order
-        let mut key_ix: HashMap<PinKey, usize> = self.pin_keys.iter().enumerate().map(|(i, k)| (k.clone(), i)).collect();
-        let mut inst_terms: HashMap<usize, Vec<(usize, usize, Option<crate::placer_base::Rect>)>> = HashMap::new();
-        for (k, n) in new.nets.iter().enumerate() {
-            if !n.signal_or_clock {
-                continue;
-            }
+        type Term<'a> = (usize, &'a str, Option<crate::placer_base::Rect>);
+        let mut inst_terms: HashMap<usize, Vec<Term<'_>>> = HashMap::new();
+        for n in new.nets.iter().filter(|n| n.signal_or_clock) {
             for t in &n.iterms {
-                inst_terms.entry(t.inst).or_default().push((t.order, k, t.shape));
+                inst_terms.entry(t.inst).or_default().push((t.order, t.mterm.as_str(), t.shape));
             }
         }
         for v in inst_terms.values_mut() {
@@ -3532,10 +3625,11 @@ impl Nesterov {
             if old_names.contains(di.name.as_str()) {
                 continue;
             }
-            for &(order, _, shape) in inst_terms.get(&k).map(Vec::as_slice).unwrap_or(&[]) {
+            for &(_, mterm, shape) in inst_terms.get(&k).map(Vec::as_slice).unwrap_or(&[]) {
                 let (off_x, off_y, cx, cy) = crate::initial_place::iterm_pin(new, k, shape);
-                key_ix.insert(PinKey::Inst(di.name.clone(), order), self.gpins.len());
-                self.pin_keys.push(PinKey::Inst(di.name.clone(), order));
+                let term = self.terms.id(mterm);
+                key_ix.insert((k as u32, term), self.gpins.len());
+                self.pin_keys.push(PinKey::Inst(k as u32, term));
                 self.gpins.push(GPin { cx, cy, off_x, off_y, gcell: cell_of_db.get(&k).copied(), ..GPin::default() });
                 self.pin_net.push(0);
             }
@@ -3548,8 +3642,8 @@ impl Nesterov {
             for m in members {
                 let Some(db) = c.insts[m].db else { continue };
                 let name = &new.insts[db].name;
-                for &(order, k, mterm) in all_terms.get(&db).map(Vec::as_slice).unwrap_or(&[]) {
-                    if let Some(&p) = key_ix.get(&PinKey::Inst(name.clone(), order)) {
+                for &(_, k, mterm) in all_terms.get(&db).map(Vec::as_slice).unwrap_or(&[]) {
+                    if let Some(&p) = key_ix.get(&(db as u32, self.terms.id(mterm))) {
                         if pin_on_unplaced_net(true, gnet_of_design.contains_key(&k)) {
                             let n = &new.nets[k];
                             return log.error("GPL", 335, format!("Pin {name}/{mterm} is on net {} ({}), which global placement does not place.", n.name, n.sig_type));
@@ -3565,13 +3659,13 @@ impl Nesterov {
             let Some(&g) = gnet_of_design.get(&k) else { continue };
             let mut pins = Vec::new();
             for t in &n.iterms {
-                if let Some(&p) = key_ix.get(&PinKey::Inst(new.insts[t.inst].name.clone(), t.order)) {
+                if let Some(&p) = key_ix.get(&(t.inst as u32, self.terms.id(&t.mterm))) {
                     pins.push(p);
                     self.pin_net[p] = g;
                 }
             }
             for b in &n.bterms {
-                if let Some(&p) = key_ix.get(&PinKey::Port(b.name.clone())) {
+                if let Some(&p) = port_ix.get(&b.name) {
                     pins.push(p);
                     self.pin_net[p] = g;
                 }
@@ -3584,18 +3678,20 @@ impl Nesterov {
     }
 
     /// The common cell `from` now at `to` (swapped into a destroyed cell's slot): every index
-    /// that names it — the regions' cells, the pins' cells, the removed fillers.
-    fn renumber_cell(&mut self, from: usize, to: usize) {
-        for nb in self.nbs.iter_mut() {
-            for x in nb.cells.iter_mut().chain(nb.removed_fillers.iter_mut().map(|f| &mut f.cell)) {
-                if *x == from {
-                    *x = to;
-                }
-            }
+    /// that names it — its region's slot, its pins' cells, a removed filler's cell — by the maps the
+    /// reference keeps (`updateHandle`), not by passes over every cell and pin per removed instance.
+    /// `slots` already has it at `to`.
+    fn renumber_cell(&mut self, from: usize, to: usize, slots: &mut CellSlots) {
+        if let Some((b, i)) = slots.cells[to] {
+            self.nbs[b].cells[i] = to;
         }
-        for p in self.gpins.iter_mut() {
-            if p.gcell == Some(from) {
-                p.gcell = Some(to);
+        if let Some((b, k)) = slots.fillers.remove(&from) {
+            self.nbs[b].removed_fillers[k].cell = to;
+            slots.fillers.insert(to, (b, k));
+        }
+        for &p in &self.gcells[to].pins {
+            if self.gpins[p].gcell == Some(from) {
+                self.gpins[p].gcell = Some(to);
             }
         }
     }
@@ -3606,8 +3702,10 @@ impl Nesterov {
     /// whole repair has landed (upstream: the prev slot needs no seeding, `updateNextIter` rotates
     /// it out before it is read).
     fn update_gcell_state(&mut self, b: usize, cells: &[usize]) {
+        let want: std::collections::HashSet<usize> = cells.iter().copied().collect();
+        let at: HashMap<usize, usize> = self.nbs[b].cells.iter().enumerate().filter(|(_, g)| want.contains(g)).map(|(i, &g)| (g, i)).collect();
         for &gi in cells {
-            let Some(i) = self.nbs[b].cells.iter().position(|&x| x == gi) else { continue };
+            let Some(&i) = at.get(&gi) else { continue };
             update_density_size_one(&mut self.gcells[gi], &self.nbs[b]);
             self.update_density_coordi_layout_inside(b, i);
             let g = &self.gcells[gi];
@@ -4891,6 +4989,23 @@ mod tests {
         assert!(!take(100, false, &s(false, 0, 90), 0.1, 0.2, 100), "no snapshot");
         assert!(!take(100, false, &s(true, 0, 90), 0.3, 0.2, 100), "snapshot overflow worse");
         assert!(!take(100, false, &s(true, 0, 100), 0.1, 0.2, 100), "HPWL not strictly lower");
+    }
+
+    // Rule (dbInst::swapMaster): a swapped instance keeps its terminals, matched by name, and lists
+    // them in the new master's order. Here x1's master goes from A VDD Y to A Y VDD: its pin Y is
+    // still Y's, and VDD, which has no pin, still has none (by place, VDD took Y's). x0 is removed.
+    #[test]
+    fn a_resized_cells_pins_are_found_by_terminal_name() {
+        let mut t = TermNames::default();
+        let (a, y) = (t.id("A"), t.id("Y"));
+        assert_eq!((t.id("A"), t.id("Y")), (a, y), "a name has one id");
+        let vdd = t.id("VDD");
+        let mut keys = vec![PinKey::Inst(0, y), PinKey::Inst(1, a), PinKey::Inst(1, y), PinKey::Port("in".into())];
+        let ix = rekey_pins(&mut keys, &[GONE, 0]);
+        let found: Vec<Option<usize>> = [a, y, vdd].iter().map(|&m| ix.get(&(0, m)).copied()).collect();
+        assert_eq!(found, [Some(1), Some(2), None]);
+        assert_eq!(keys, [PinKey::Inst(GONE, y), PinKey::Inst(0, a), PinKey::Inst(0, y), PinKey::Port("in".into())]);
+        assert_eq!(rekey_pins(&mut keys, &[0]).len(), 2, "a removed instance's pin stays removed at the next edit");
     }
 
     /// Upstream rule (`fixPointers`, 62f47d8e56 at the pin): a terminal with a placer pin on a net
