@@ -37,7 +37,9 @@ pub struct DbRouter<'a> {
     /// resizer job timing under them.
     clock_latencies: Vec<serde_json::Value>,
     /// A diagnostic: where each resizer call writes its debug trace (`<path>.<call>`, from 1),
-    /// at the levels the job's `set_debug_level RSZ ...` steps set.
+    /// at the levels the job's `set_debug_level RSZ ...` steps set. Beside it, the call itself:
+    /// the design as it was given (`<path>.<call>.odb`) and the job that replays it alone
+    /// (`<path>.<call>.json`).
     pub rsz_trace: Option<String>,
     /// The design re-read after the resizer edits it.
     pub read_design: Option<&'a ReadDesign<'a>>,
@@ -197,6 +199,11 @@ impl Router for DbRouter<'_> {
         self.rsz_calls += 1;
         if let Some(p) = &self.rsz_trace {
             job["timing_trace"] = json!(format!("{p}.{}", self.rsz_calls));
+            let odb = format!("{p}.{}.odb", self.rsz_calls);
+            self.db.write(&odb).map_err(e)?;
+            let mut alone = job.clone();
+            alone["steps"].as_array_mut().expect("the steps").insert(0, json!({ "cmd": "read_db", "args": [odb] }));
+            std::fs::write(format!("{p}.{}.json", self.rsz_calls), alone.to_string()).map_err(e)?;
         }
         // `db_cbk_->addOwner(block)` before the reweight: the placer's own callbacks
         self.db.observer_log_start().map_err(e)?;
