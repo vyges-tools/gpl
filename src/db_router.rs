@@ -6,7 +6,7 @@ use crate::log::{refuse, Log, Res};
 use crate::route_base::{GrtCongestion, GrtLayer, Router, RudyInputs};
 use vyges_grt::adjust::EdgeState;
 use vyges_grt::capacity::Direction;
-use vyges_grt::global_route::{route_design, setup_adjust, setup_tech, RouteOptions};
+use vyges_grt::global_route::{route_design, setup_adjust, setup_nets, setup_tech, RouteOptions};
 use vyges_grt::{update_db_congestion, CongestionEdge, DbCongestionLayer};
 use vyges_opendb::Db;
 
@@ -262,13 +262,19 @@ impl Router for DbRouter<'_> {
     }
 
     /// `Rudy::Rudy` on an uninitialized router: `getMinMaxLayer`, `initFastRoute(min, max, false)`
-    /// up to its adjustments (the nets it builds after do not touch the edges), the grid and the
-    /// capacity-reduction data; the routing layers' pitches for the wire width.
+    /// — its adjustments, then, in a design with a macro or a pad, its nets, because `initNetlist`
+    /// ends with `addResourcesForPinAccess`: the edge at each macro or pad pin gains a track, so
+    /// the tile's capacity and reduction change. Without one the nets do not touch the edges and
+    /// are not built. Then the grid and the capacity-reduction data; the routing layers' pitches
+    /// for the wire width.
     fn rudy_inputs(&mut self, _log: &mut Log) -> Res<RudyInputs> {
         let opts = RouteOptions::new();
         let t = setup_tech(self.db, &opts).map_err(e)?;
         let mut grt_log = Vec::new();
-        let adjusted = setup_adjust(self.db, &t, &opts, &mut grt_log).map_err(e)?;
+        let mut adjusted = setup_adjust(self.db, &t, &opts, &mut grt_log).map_err(e)?;
+        if adjusted.has_macros_or_pads && self.edges.is_none() {
+            setup_nets(self.db, &t, &mut adjusted.edges, true, &opts, &mut grt_log).map_err(e)?;
+        }
         // an uninitialized router only: a routed one keeps its edges
         if self.edges.is_none() {
             let horizontal: Vec<bool> = t.fast_route.directions.iter().map(|d| *d == Some(Direction::Horizontal)).collect();
