@@ -49,6 +49,26 @@ impl<'a> DbRouter<'a> {
     pub fn new(db: &'a mut Db) -> DbRouter<'a> {
         DbRouter { db, edges: None, rsz_steps: Vec::new(), rsz_trace: None, rsz_calls: 0, sta_levels: None, clock_latencies: Vec::new(), read_design: None }
     }
+
+    /// `initClockNets`: with a library, the nets the session's clocks reach become CLOCK nets in
+    /// the database, so the placed design is written with them. The session (libraries,
+    /// constraints) is the resizer's; without a library or constraints there is no clock to find.
+    fn init_clock_nets(&mut self) -> Res<()> {
+        use serde_json::json;
+        let has = |cmd: &str| self.rsz_steps.iter().any(|s| s["cmd"] == cmd);
+        if !has("read_liberty") || !has("read_sdc") {
+            return Ok(());
+        }
+        let mut steps = self.rsz_steps.clone();
+        steps.push(json!({ "cmd": "init_clock_nets", "args": [] }));
+        let db = std::mem::replace(&mut *self.db, Db::new());
+        let (report, db) = vyges_rsz::job::run_owned(&json!({ "steps": steps }), db).map_err(|e| crate::log::Stop::Refused(format!("the clock nets: {e}")))?;
+        *self.db = db;
+        if report["clock_nets"].is_null() {
+            return refuse(format!("the clock nets: {}", report["reason"].as_str().unwrap_or("not found")));
+        }
+        Ok(())
+    }
 }
 
 thread_local! {
@@ -262,21 +282,25 @@ impl Router for DbRouter<'_> {
     }
 
     /// `Rudy::Rudy` on an uninitialized router: `getMinMaxLayer`, `initFastRoute(min, max, false)`
-    /// — its adjustments, then, in a design with a macro or a pad, its nets, because `initNetlist`
-    /// ends with `addResourcesForPinAccess`: the edge at each macro or pad pin gains a track, so
-    /// the tile's capacity and reduction change. Without one the nets do not touch the edges and
-    /// are not built. Then the grid and the capacity-reduction data; the routing layers' pitches
-    /// for the wire width.
-    fn rudy_inputs(&mut self, _log: &mut Log) -> Res<RudyInputs> {
+    /// — its adjustments, then its nets: the clock nets typed ([`Self::init_clock_nets`]), then
+    /// `findNets` warns of each net with more than 1000 terminals
+    /// (GRT-0281), in any design; `initNetlist` ends with `addResourcesForPinAccess`: in a design
+    /// with a macro or a pad, the edge at each macro or pad pin gains a track, so the tile's
+    /// capacity and reduction change. The router is not verbose here, so what its set-up logs is
+    /// what prints. Then the grid and the capacity-reduction data; the routing layers' pitches for
+    /// the wire width.
+    fn rudy_inputs(&mut self, log: &mut Log) -> Res<RudyInputs> {
         let opts = RouteOptions::new();
         let t = setup_tech(self.db, &opts).map_err(e)?;
         let mut grt_log = Vec::new();
         let mut adjusted = setup_adjust(self.db, &t, &opts, &mut grt_log).map_err(e)?;
-        if adjusted.has_macros_or_pads && self.edges.is_none() {
-            setup_nets(self.db, &t, &mut adjusted.edges, true, &opts, &mut grt_log).map_err(e)?;
-        }
         // an uninitialized router only: a routed one keeps its edges
         if self.edges.is_none() {
+            self.init_clock_nets()?;
+            setup_nets(self.db, &t, &mut adjusted.edges, adjusted.has_macros_or_pads, &opts, &mut grt_log).map_err(e)?;
+            for line in vyges_grt::log::lines(&grt_log) {
+                log.relay(&line);
+            }
             let horizontal: Vec<bool> = t.fast_route.directions.iter().map(|d| *d == Some(Direction::Horizontal)).collect();
             let a = adjusted.edges;
             self.edges = Some(Edges { x_grid: a.x_grid, y_grid: a.y_grid, horizontal, h3: a.h3, v3: a.v3 });
@@ -315,6 +339,10 @@ impl Router for DbRouter<'_> {
         let a = &res.after;
         let Some(g3) = &a.final_3d else { return refuse("the global route left no 3D edges") };
         let ((lx, cnt_x, tile_x), (ly, cnt_y, tile_y)) = res.gcell_grid;
+        // `updateDbCongestion` puts its grid in the database in place of the one there, whether or not
+        // the placement then acts on the congestion, so the placed design's DEF carries it. The
+        // capacity and usage per gcell are used below and not stored: the DEF has only the patterns.
+        self.db.block_reset_gcell_grid((lx, cnt_x, tile_x), (ly, cnt_y, tile_y)).map_err(e)?;
         let cells = (cnt_x * cnt_y) as usize;
         let n_router = g3.num_layers;
         // the routed edges: capacity and usage from the route, reductions from its adjustments
