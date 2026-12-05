@@ -553,6 +553,7 @@ impl RouteBase {
             self.final_average_rc
         } else {
             let g = router.global_route(log, locations)?;
+            crate::stage("gpl:global_route");
             self.update_grt_route(log, &g, std_centres);
             self.grt_rc(log, &g)
         };

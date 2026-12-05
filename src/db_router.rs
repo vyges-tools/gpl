@@ -32,7 +32,9 @@ pub struct DbRouter<'a> {
     rsz_calls: usize,
     /// The resizer's timer levels as its last call left them: the reference's one timer persists
     /// across the reweights, its incremental levels with it.
-    sta_levels: Option<serde_json::Value>,
+    /// A map, handed to and from the resizer in memory (`run_levels`): millions of pins on a
+    /// large block, which a JSON round trip would copy several times per call.
+    sta_levels: Option<vyges_rsz::job::Levels>,
     /// The virtual clock tree's latencies in force (`ClockBase::virtual_inserts_`), each reweight's
     /// resizer job timing under them.
     clock_latencies: Vec<serde_json::Value>,
@@ -213,9 +215,6 @@ impl Router for DbRouter<'_> {
         if !self.clock_latencies.is_empty() {
             job["clock_latencies"] = json!(self.clock_latencies);
         }
-        if let Some(l) = &self.sta_levels {
-            job["sta_levels"] = l.clone();
-        }
         self.rsz_calls += 1;
         if let Some(p) = &self.rsz_trace {
             job["timing_trace"] = json!(format!("{p}.{}", self.rsz_calls));
@@ -223,14 +222,20 @@ impl Router for DbRouter<'_> {
             self.db.write(&odb).map_err(e)?;
             let mut alone = job.clone();
             alone["steps"].as_array_mut().expect("the steps").insert(0, json!({ "cmd": "read_db", "args": [odb] }));
+            // the replayable job carries the levels in JSON (`run_owned` reads them from there)
+            if let Some(l) = &self.sta_levels {
+                alone["sta_levels"] = json!(l);
+            }
             std::fs::write(format!("{p}.{}.json", self.rsz_calls), alone.to_string()).map_err(e)?;
         }
         // `db_cbk_->addOwner(block)` before the reweight: the placer's own callbacks
         self.db.observer_log_start().map_err(e)?;
         let net_ids_before = self.db.net_ids();
         let db = std::mem::replace(&mut *self.db, Db::new());
-        let (report, db) = vyges_rsz::job::run_owned(&job, db).map_err(|e| crate::log::Stop::Refused(format!("the resizer: {e}")))?;
+        crate::stage("gpl:rsz_call");
+        let (report, db, levels) = vyges_rsz::job::run_levels(&job, db, self.sta_levels.take()).map_err(|e| crate::log::Stop::Refused(format!("the resizer: {e}")))?;
         *self.db = db;
+        crate::stage("gpl:rsz_returned");
         if matches!(report["status"].as_str(), Some("refused") | Some("error")) {
             return refuse(format!("the resizer: {}", report["reason"].as_str().unwrap_or("refused")));
         }
@@ -255,9 +260,10 @@ impl Router for DbRouter<'_> {
         if let Ok(path) = std::env::var("VYGES_GPL_EVENTS") {
             let _ = std::fs::write(format!("{path}.{}", self.rsz_calls), events.join("\n") + "\n");
         }
-        self.sta_levels = report.get("sta_levels").cloned();
+        self.sta_levels = levels;
         let net_ids_after = self.db.net_ids();
         let design = read_design(self.db)?;
+        crate::stage("gpl:read_design");
         if design.nets.len() != net_ids_after.len() {
             return refuse("the design's nets are not the block's: net ids unaligned");
         }

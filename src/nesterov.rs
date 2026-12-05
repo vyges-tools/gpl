@@ -3833,8 +3833,10 @@ impl Nesterov {
             log.relay(l);
         }
         let absorbed = self.absorb_netlist(log, &td.design, &report.design, &report, common, td.pad_right)?;
+        crate::stage("gpl:absorbed");
         td.design = report.design;
         let proceed = self.timing_weights(log, &report.slacks, common, &td.design, &td.state);
+        crate::stage("gpl:timing_weights");
         // `routability_need` stays up until routability's last pass; only after it does a pass
         // keep routability's inflation and inflate its own new cells (before their state is set
         // up). A virtual pass is refused above, so `!virtual_td` holds here.

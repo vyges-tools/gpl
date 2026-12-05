@@ -31,6 +31,15 @@ pub mod route_base;
 pub mod run;
 pub mod timing_driven;
 
+/// A stage boundary for the time-and-memory table (`VYGES_RSZ_STAGES`): the resizer's stamp,
+/// so placement's and the resizer's stages read as one sequence. Nothing without the resizer.
+pub fn stage(name: &str) {
+    #[cfg(feature = "cli")]
+    vyges_rsz::stage(name);
+    #[cfg(not(feature = "cli"))]
+    let _ = name;
+}
+
 /// The `vyges-gpl` command-line entry (the binary's `main`), built into the library too so a
 /// suite binary can link every engine and run the one it is invoked as.
 #[cfg(feature = "suite")]
