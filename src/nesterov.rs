@@ -2512,6 +2512,16 @@ impl Nesterov {
 
     /// `getWireLengthGradientWA`: the cell's pins in order, each weighted by its net (`gi`: the
     /// cell in the common store).
+    /// The wirelength half of a cell's Jacobi preconditioner (`refreshWireLengthPreconditioners`,
+    /// OpenROAD #12427, in the b6cfa691 pin): the sum, in pin order from 0, of each pin's net
+    /// total weight — a filler, with no pins, 0. Upstream caches it and refreshes the cache at
+    /// every point the weights change (construction, `fixPointers`, after the timing-driven
+    /// weights, after the routability weights, after the power weights), so summing it here is
+    /// the same value. (Before: the pin count, which it equals while every weight is 1.)
+    fn wire_length_preconditioner(&self, gi: usize) -> f32 {
+        wl_preconditioner(&self.gcells[gi].pins, &self.gnets, &self.pin_net)
+    }
+
     fn wl_gradient(&self, gi: usize, pin_net: &[usize]) -> FloatPoint {
         let mut s = FloatPoint::default();
         for &p in &self.gcells[gi].pins {
@@ -2568,7 +2578,7 @@ impl Nesterov {
             let g = &self.gcells[self.nbs[b].cells[i]];
             sum[i].x = wl[i].x + p * den[i].x;
             sum[i].y = wl[i].y + p * den[i].y;
-            let wl_pre = g.pins.len() as f32;
+            let wl_pre = self.wire_length_preconditioner(self.nbs[b].cells[i]);
             let area = g.dx() as f32 * g.dy() as f32;
             let pre_x = (wl_pre + p * area).max(MIN_PRECONDITIONER);
             let pre_y = (wl_pre + p * area).max(MIN_PRECONDITIONER);
@@ -4465,6 +4475,15 @@ impl Nesterov {
     }
 }
 
+/// See [`Nesterov::wire_length_preconditioner`].
+fn wl_preconditioner(pins: &[usize], gnets: &[GNet], pin_net: &[usize]) -> f32 {
+    let mut pre = 0.0f32;
+    for &p in pins {
+        pre += gnets[pin_net[p]].total_weight();
+    }
+    pre
+}
+
 /// A cell's pins as `spreadStackedGCells` keys them: (net, offset x, offset y) for each pin on a
 /// net of more than one pin (`(net, pins on the net, offset x, offset y)` in), sorted.
 fn stack_pins(pins: impl Iterator<Item = (usize, usize, i32, i32)>) -> Vec<(usize, i32, i32)> {
@@ -5169,6 +5188,20 @@ mod tests {
         // 2 DBU for 3 columns: pitch 1 and a grid wider than the region, from its low edge
         let s = stack_slots(9, (1, 1), (100, 100), (0, 0, 2, 2));
         assert_eq!(&s[..3], &[(0, 0), (1, 0), (2, 0)]);
+    }
+
+    /// Upstream rule (`refreshWireLengthPreconditioners`, OpenROAD #12427): a cell's wirelength
+    /// preconditioner is the sum of its pins' net weights (timing × custom), not its pin count;
+    /// with every weight 1 the two agree.
+    #[test]
+    fn the_wirelength_preconditioner_sums_net_weights() {
+        let net = |t: f32, c: f32| GNet { timing_weight: t, custom_weight: c, ..GNet::default() };
+        let gnets = vec![net(1.0, 1.0), net(1.9, 1.0), net(1.0, 1.25)];
+        let pin_net = vec![0, 1, 2, 1];
+        assert_eq!(wl_preconditioner(&[0, 1, 2, 3], &gnets, &pin_net), ((1.0f32 + 1.9) + 1.25) + 1.9);
+        assert_eq!(wl_preconditioner(&[], &gnets, &pin_net), 0.0);
+        let ones = vec![net(1.0, 1.0); 3];
+        assert_eq!(wl_preconditioner(&[0, 1, 2, 3], &ones, &pin_net), 4.0);
     }
 
     /// Upstream rule (`spreadStackedGCells` keys, #12411 + d63f311de6): cells stack only with the
