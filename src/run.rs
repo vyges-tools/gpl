@@ -389,7 +389,8 @@ fn do_incremental_place(log: &mut Log, d: &Design, v: &Vars, ipv: &IpVars, o: ne
     // Phase 1 may diverge and hand over to phase 2: a divergence warns instead of stopping.
     np.set_allow_divergence_recovery(true);
     let mut iter = nesterov::run_nesterov_loop(log, d, &mut np)?;
-    let phase1_diverged = np.diverged_last_run();
+    let phase1_stop = np.last_stop;
+    let phase1_diverged = phase1_stop == nesterov::PlaceStop::Diverged;
     // `updateDb` then `reportHpwlMetric` at the end of this pass
     let Some(router) = router else { return refuse("-incremental needs the design database to write between its passes") };
     router.write_locations(log, &nesterov::placed_locations(&common, &np))?;
@@ -402,15 +403,21 @@ fn do_incremental_place(log: &mut Log, d: &Design, v: &Vars, ipv: &IpVars, o: ne
     np.set_allow_divergence_recovery(false);
     log.info("GPL", 133, "Unlocking all instances");
     nesterov::unlock_all(&mut np, &mut common);
-    // Phase 1 may run out of its iterations short of the target: phase 2 finishes from there.
-    let phase1_missed_target = !phase1_diverged && np.average_overflow() > o.overflow;
-    if phase1_diverged || phase1_missed_target {
+    // Phase 2 unless phase 1 converged: it may also have run out of iterations or stopped on a
+    // reverted snapshot with a region over target (OpenROAD #12297, in the b6cfa691 pin; before,
+    // only a divergence or a last overflow above the target).
+    if phase2_needed(phase1_stop) {
         // phase 2 ramps the density penalty up in place when the overflow regresses
         np.enable_incremental_density_penalty_guard();
         iter = nesterov::continue_nesterov_place(log, d, &mut np, o.overflow, o.max_iter, iter + 1)?;
     }
     let locations = nesterov::placed_locations(&common, &np);
     Ok(Outcome::Placed(common, bases, locations, iter, Vec::new()))
+}
+
+/// `doIncrementalPlace`: phase 2 runs whenever phase 1's result is not `kConverged`.
+fn phase2_needed(phase1: nesterov::PlaceStop) -> bool {
+    phase1 != nesterov::PlaceStop::Converged
 }
 
 /// `doIncrementalPlace`'s `total_placeable_insts_ == 0`: no region (the top level or a group's)
@@ -471,5 +478,17 @@ mod tests {
         assert_eq!(log.lines().last().unwrap(), "[ERROR STA-0562] global_placement -verbose is not a known keyword or flag.");
         assert!(parse_key_args(&mut log, "global_placement", &s(&["x"]), KEYS, FLAGS).is_err());
         assert_eq!(log.lines().last().unwrap(), "[ERROR STA-0564] global_placement positional arguments not supported.");
+    }
+
+    /// Upstream rule (`doIncrementalPlace`, OpenROAD #12297): phase 2 follows any phase-1 stop but
+    /// convergence — a reverted snapshot or the iteration limit included, whatever the last
+    /// overflow read (before: only a divergence, or a last overflow above the target).
+    #[test]
+    fn incremental_phase_two_follows_any_stop_but_convergence() {
+        use nesterov::PlaceStop::*;
+        assert!(!phase2_needed(Converged));
+        for s in [IterationLimit, RevertedAfterDivergence, Diverged, NotRun] {
+            assert!(phase2_needed(s), "{s:?}");
+        }
     }
 }

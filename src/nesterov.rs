@@ -762,8 +762,19 @@ pub struct Nesterov {
     average_overflow_unscaled: f32,
     min_hpwl: i64,
     is_min_hpwl: bool,
+    /// The overflow and iteration of the placement `min_hpwl` was measured on (OpenROAD #12297);
+    /// copied to the snapshot's only when the snapshot is saved.
+    min_hpwl_overflow: f32,
+    min_hpwl_iter: i32,
     diverge_snapshot_iter: i32,
     diverge_snapshot_overflow: f32,
+    /// `overflow_update_is_stale_` / `last_overflow_iter_`: whether `average_overflow_unscaled`
+    /// still describes the placement (not after a revert, nor at a loop's start), and the
+    /// iteration of the last update ([`Nesterov::final_overflow`]).
+    overflow_update_is_stale: bool,
+    last_overflow_iter: i32,
+    /// How the last loop stopped (`PlaceResult::stop`).
+    pub last_stop: PlaceStop,
     /// `routability_settle_wait_start_iter_`: the iteration routability's end began waiting for
     /// the cells to settle, -1 when not waiting.
     routability_settle_wait_start_iter: i32,
@@ -957,8 +968,13 @@ pub fn init_nesterov_place(log: &mut Log, d: &Design, c: &mut Common, ip: &mut I
         average_overflow_unscaled: 0.0,
         min_hpwl: i64::MAX,
         is_min_hpwl: false,
+        min_hpwl_overflow: 0.0,
+        min_hpwl_iter: 0,
         diverge_snapshot_iter: 0,
         diverge_snapshot_overflow: 0.0,
+        overflow_update_is_stale: true,
+        last_overflow_iter: 0,
+        last_stop: PlaceStop::NotRun,
         routability_settle_wait_start_iter: -1,
         num_region_diverged: 0,
         diverge: None,
@@ -3011,8 +3027,7 @@ impl Nesterov {
             if let Some(io) = nb.io.as_mut() {
                 io.commit_next(log, iter);
             }
-            let fraction = iter as f32 / max_iter as f32;
-            let denom = (nesterov_insts_area(nb) as f32).max(fraction * nb.non_place_insts_area as f32 * 0.05f32);
+            let denom = overflow_denominator(nb, iter, max_iter);
             nb.sum_overflow = nb.bg.overflow as f32 / denom;
             nb.sum_overflow_unscaled = nb.bg.overflow_unscaled as f32 / denom;
         }
@@ -3062,12 +3077,14 @@ impl Nesterov {
         self.average_overflow = total / n;
         self.average_overflow_unscaled = total_unscaled / n;
         self.update_wirelength_coef(self.average_overflow);
+        self.overflow_update_is_stale = false;
+        self.last_overflow_iter = iter;
         if !self.o.disable_revert_if_diverge {
             let hpwl = self.hpwl();
             if hpwl < self.min_hpwl && f64::from(self.average_overflow_unscaled) <= 0.25 {
                 self.min_hpwl = hpwl;
-                self.diverge_snapshot_overflow = self.average_overflow_unscaled;
-                self.diverge_snapshot_iter = iter + 1;
+                self.min_hpwl_overflow = self.average_overflow_unscaled;
+                self.min_hpwl_iter = iter + 1;
                 self.is_min_hpwl = true;
             } else {
                 self.is_min_hpwl = false;
@@ -3159,6 +3176,9 @@ impl Nesterov {
         if self.num_region_diverged == 0 && self.is_min_hpwl && !self.o.disable_revert_if_diverge && routability_off {
             s.diverge_coef = (self.wl_coef_x, self.wl_coef_y);
             s.diverge_hpwl = self.min_hpwl;
+            // the minimum's overflow and iteration go with the snapshot only now (#12297)
+            self.diverge_snapshot_overflow = self.min_hpwl_overflow;
+            self.diverge_snapshot_iter = self.min_hpwl_iter;
             for b in 0..self.nbs.len() {
                 self.save_snapshot(log, b);
             }
@@ -3224,6 +3244,7 @@ impl Nesterov {
             self.revert_to_snapshot(log, b);
             self.reset_min_sum_overflow(b);
         }
+        self.overflow_update_is_stale = true;
         *cur_a = 1.0;
         self.routability_settle_wait_start_iter = -1;
         self.min_hpwl = i64::MAX;
@@ -3243,6 +3264,7 @@ impl Nesterov {
             self.revert_to_snapshot(log, b);
             self.reset_min_sum_overflow(b);
         }
+        self.overflow_update_is_stale = true;
     }
 
     /// `NesterovBase::checkConvergence`: at the target overflow, the closing row (a region's named),
@@ -3946,8 +3968,8 @@ impl Nesterov {
         let hpwl = self.hpwl();
         (self.min_hpwl, self.is_min_hpwl) = td_min_hpwl(self.average_overflow_unscaled, hpwl);
         if self.is_min_hpwl {
-            self.diverge_snapshot_overflow = self.average_overflow_unscaled;
-            self.diverge_snapshot_iter = iter + 1;
+            self.min_hpwl_overflow = self.average_overflow_unscaled;
+            self.min_hpwl_iter = iter + 1;
         }
         // the next iteration restarts the momentum (GPL-0111, upstream af3dfe97f09)
         self.reset_nesterov_momentum = true;
@@ -4703,11 +4725,6 @@ impl Nesterov {
         self.allow_divergence_recovery = allow;
     }
 
-    /// `divergedLastRun`: a region diverged.
-    pub fn diverged_last_run(&self) -> bool {
-        self.num_region_diverged > 0
-    }
-
     /// `clearDivergence`: no region diverged, no message, every region's flag down.
     pub fn clear_divergence(&mut self) {
         self.num_region_diverged = 0;
@@ -4717,12 +4734,45 @@ impl Nesterov {
         }
     }
 
-    /// `getAverageOverflow`: the unscaled average overflow of the last iteration (the
-    /// reference's name; it returns `average_overflow_unscaled_`).
-    #[allow(clippy::misnamed_getters)]
-    pub fn average_overflow(&self) -> f32 {
-        self.average_overflow_unscaled
+}
+
+/// `PlaceStop`: how a Nesterov loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaceStop {
+    NotRun,
+    Converged,
+    IterationLimit,
+    RevertedAfterDivergence,
+    Diverged,
+}
+
+impl Nesterov {
+    /// `getFinalOverflow`: the last update's average unscaled overflow while it still describes
+    /// the placement; after a revert (or before a loop's first update) the mean over the regions
+    /// of their bins' unscaled overflow over the overflow denominator at the last update's
+    /// iteration (`getCurrentSumOverflowUnscaled`).
+    pub fn final_overflow(&self) -> f32 {
+        if !self.overflow_update_is_stale {
+            return self.average_overflow_unscaled;
+        }
+        let mut sum = 0.0f32;
+        for nb in &self.nbs {
+            sum += current_sum_overflow_unscaled(nb, self.last_overflow_iter, self.max_iter);
+        }
+        sum / self.nbs.len() as f32
     }
+}
+
+/// `getCurrentSumOverflowUnscaled(iter)`: the bins' unscaled overflow over `getOverflowDenominator`.
+fn current_sum_overflow_unscaled(nb: &Nb, iter: i32, max_iter: i32) -> f32 {
+    nb.bg.overflow_unscaled as f32 / overflow_denominator(nb, iter, max_iter)
+}
+
+/// `getOverflowDenominator`: the movable area, or 5% of the fixed area times the fraction of the
+/// iterations done, the greater.
+fn overflow_denominator(nb: &Nb, iter: i32, max_iter: i32) -> f32 {
+    let fraction = iter as f32 / max_iter as f32;
+    (nesterov_insts_area(nb) as f32).max(fraction * nb.non_place_insts_area as f32 * 0.05f32)
 }
 
 /// `PlacerBase::unlockAll` for every region: no cell (and no instance) locked.
@@ -4853,19 +4903,32 @@ fn resume_nesterov_place(log: &mut Log, d: &Design, np: &mut Nesterov, start_ite
             None => t.router.as_deref_mut().expect("timing-driven placement alone holds its own router").resize_slack_preamble(log)?,
         }
     }
+    // The overflow of the placement this call starts from — perhaps a snapshot an earlier call
+    // reverted to; only the penalty guard reads it (#12297).
+    let start_overflow = if np.incremental_penalty_guard_requested { np.final_overflow() } else { 0.0 };
+    np.overflow_update_is_stale = true;
+    np.last_overflow_iter = start_iter;
     // diverged in `init`: the loop is skipped
     if np.num_region_diverged > 0 {
         let (code, msg) = np.diverge.unwrap_or((0, ""));
         if np.allow_divergence_recovery {
             log.warn("GPL", code, msg);
+            np.last_stop = PlaceStop::Diverged;
             return Ok(start_iter);
         }
         return log.error("GPL", code, msg);
     }
+    // each call starts without an earlier call's snapshot or minimum HPWL (#12297)
+    np.diverge_snapshot_overflow = 0.0;
+    np.diverge_snapshot_iter = 0;
+    np.min_hpwl = i64::MAX;
+    np.min_hpwl_overflow = 0.0;
+    np.min_hpwl_iter = 0;
+    np.is_min_hpwl = false;
     // the density-penalty guard (incremental placement's second pass; not with routability)
     let guard_active = np.incremental_penalty_guard_requested && np.o.routability.is_none();
     np.incremental_penalty_guard_requested = false;
-    let mut guard = PenaltyGuard { factor: 1.0, best_overflow: np.average_overflow_unscaled, retries: 0 };
+    let mut guard = PenaltyGuard { factor: 1.0, best_overflow: start_overflow, retries: 0 };
     if guard_active {
         np.apply_density_penalty_factor(guard.factor);
         log.info("GPL", 191, format!("Incremental density-penalty guard enabled: penalty factor {}, starting overflow {:.3}.", guard.factor, guard.best_overflow));
@@ -4885,6 +4948,7 @@ fn resume_nesterov_place(log: &mut Log, d: &Design, np: &mut Nesterov, start_ite
     let (mut td_count, mut td_delta) = (0i32, 0i64);
     let mut cur_a = 1.0f32;
     let mut iter = start_iter;
+    let mut stop = PlaceStop::IterationLimit;
     while iter < np.max_iter {
         if np.reset_nesterov_momentum {
             cur_a = 1.0;
@@ -4899,6 +4963,7 @@ fn resume_nesterov_place(log: &mut Log, d: &Design, np: &mut Nesterov, start_ite
             np.nesterov_adjust_phi(b);
         }
         if np.num_region_diverged > 0 {
+            stop = PlaceStop::Diverged;
             break;
         }
         np.np_update_next_iter(log, d, iter);
@@ -4922,7 +4987,11 @@ fn resume_nesterov_place(log: &mut Log, d: &Design, np: &mut Nesterov, start_ite
             }
         }
         match np.np_is_diverged(log, d, &mut snaps, &mut cur_a, route.as_deref_mut()) {
-            DivergeAction::Stop => break,
+            // a stop that left no region diverged reverted to the snapshot first
+            DivergeAction::Stop => {
+                stop = if np.num_region_diverged > 0 { PlaceStop::Diverged } else { PlaceStop::RevertedAfterDivergence };
+                break;
+            }
             // the reverted placement goes on from the next iteration
             DivergeAction::Resume => {
                 iter += 1;
@@ -4966,6 +5035,7 @@ fn resume_nesterov_place(log: &mut Log, d: &Design, np: &mut Nesterov, start_ite
                         np.revert_to_snapshot(log, b);
                         np.reset_min_sum_overflow(b);
                     }
+                    np.overflow_update_is_stale = true;
                 }
                 if need && revert_init {
                     log.info("GPL", 87, "Routability end iteration: increase inflation and revert back to snapshot.");
@@ -4979,10 +5049,12 @@ fn resume_nesterov_place(log: &mut Log, d: &Design, np: &mut Nesterov, start_ite
             }
         }
         if np.np_is_converged(log, d, iter, &mut route, route_iters)? {
+            stop = PlaceStop::Converged;
             break;
         }
         iter += 1;
     }
+    np.last_stop = stop;
     // a loop that ran out of iterations takes the min-HPWL snapshot when no worse (upstream e27117b72a)
     if max_iter_takes_min_hpwl_snapshot(iter, np.max_iter, np.o.disable_revert_if_diverge, &snaps, np.diverge_snapshot_overflow, np.average_overflow_unscaled, np.hpwl()) {
         log.warn("GPL", 121, "Reached the maximum number of iterations, reverting to snapshot with min hpwl.");
