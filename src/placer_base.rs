@@ -232,7 +232,7 @@ pub struct Vars {
 }
 
 /// A placer instance (`gpl::Instance`): a design instance (`db`) or a dummy.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Instance {
     pub db: Option<usize>,
     pub lx: i32,
@@ -244,6 +244,10 @@ pub struct Instance {
     /// `Instance::isLocked`: incremental placement locks the instances already PLACED, and a
     /// converged Nesterov region locks its own; a locked instance does not move.
     pub locked: bool,
+    /// The database lower-left less the centre, recorded when the box is read from the database
+    /// (`copyDbLocation`, OpenROAD #12415): where the database instance goes for a given centre.
+    pub db_off_x: i32,
+    pub db_off_y: i32,
 }
 
 impl Instance {
@@ -264,6 +268,28 @@ impl Instance {
     }
     pub fn is_place_instance(&self) -> bool {
         self.db.is_some() && !self.fixed
+    }
+
+    /// `copyDbLocation`: the database box, widened by the padding when movable; then (OpenROAD
+    /// #12415, in the b6cfa691 pin) the database lower-left's offset from the PADDED box's centre
+    /// is recorded, so a later write-back puts the database instance where its centre was placed
+    /// whatever the padding and the pin-density scaling did to the box.
+    pub fn copy_db_location(&mut self, b: Rect, pad_left: i32, pad_right: i32, site_x: i32) {
+        self.lx = b.lx;
+        self.ly = b.ly;
+        self.ux = b.lx + b.dx();
+        self.uy = b.ly + b.dy();
+        if self.is_place_instance() {
+            self.lx -= pad_left * site_x;
+            self.ux += pad_right * site_x;
+        }
+        self.db_off_x = b.lx - self.cx();
+        self.db_off_y = b.ly - self.cy();
+    }
+
+    /// `dbLocationAt`: the database lower-left that puts this instance's centre at (cx, cy).
+    pub fn db_location_at(&self, cx: i32, cy: i32) -> (i32, i32) {
+        (cx + self.db_off_x, cy + self.db_off_y)
     }
 
     /// `Instance::extendSizeByScale`: about its centre, each side × scale (truncated); the
@@ -348,12 +374,8 @@ pub fn placer_base_common(log: &mut Log, d: &Design, v: &Vars) -> Res<Common> {
             macro_ = true;
             log.warn("GPL", 134, format!("Master {} is not marked as a BLOCK in LEF but is more than {ROW_LIMIT} rows tall.  It will be treated as a macro.", di.master));
         }
-        // copyDbLocation: the box, widened by the padding when movable.
-        let mut inst = Instance { db: Some(k), lx: di.bbox.lx, ly: di.bbox.ly, ux: di.bbox.lx + di.bbox.dx(), uy: di.bbox.ly + di.bbox.dy(), fixed: di.fixed, macro_, locked: false };
-        if inst.is_place_instance() {
-            inst.lx -= v.pad_left * site_x;
-            inst.ux += v.pad_right * site_x;
-        }
+        let mut inst = Instance { db: Some(k), fixed: di.fixed, macro_, ..Instance::default() };
+        inst.copy_db_location(di.bbox, v.pad_left, v.pad_right, site_x);
         if di.bbox.dy() > d.core.dy() {
             return log.error("GPL", 119, format!("instance {} height is larger than core.", di.name));
         }
@@ -627,7 +649,7 @@ fn init_insts_for_unusable_sites(log: &mut Log, d: &Design, c: &Common, b: &Base
                         grid[at(x, y)] = Site::FixedInst;
                     }
                 }
-                dummies.push(Instance { db: None, lx: rb.lx + sx * start, ly: rb.ly + sy * j, ux: rb.lx + sx * end_x, uy: rb.ly + sy * end_y, fixed: true, macro_: false, locked: false });
+                dummies.push(Instance { db: None, lx: rb.lx + sx * start, ly: rb.ly + sy * j, ux: rb.lx + sx * end_x, uy: rb.ly + sy * end_y, fixed: true, macro_: false, locked: false, db_off_x: 0, db_off_y: 0 });
             }
             // The reference's `for` steps past the cell that ended the run.
             i += 1;
@@ -679,7 +701,7 @@ mod tests {
     // Rule (snapOutward): fixed instances snap down at the low side and up at the high side.
     #[test]
     fn fixed_instances_snap_outward() {
-        let mut i = Instance { db: Some(0), lx: 195, ly: 10, ux: 385, uy: 1410, fixed: true, macro_: false, locked: false };
+        let mut i = Instance { db: Some(0), lx: 195, ly: 10, ux: 385, uy: 1410, fixed: true, macro_: false, locked: false, db_off_x: 0, db_off_y: 0 };
         i.snap_outward(0, 0, 190, 1400);
         assert_eq!((i.lx, i.ly, i.ux, i.uy), (190, 0, 570, 2800));
     }
@@ -688,9 +710,28 @@ mod tests {
     // way with integer division.
     #[test]
     fn extension_is_about_the_integer_centre() {
-        let mut i = Instance { db: Some(0), lx: 0, ly: 0, ux: 381, uy: 1400, fixed: false, macro_: false, locked: false };
+        let mut i = Instance { db: Some(0), lx: 0, ly: 0, ux: 381, uy: 1400, fixed: false, macro_: false, locked: false, db_off_x: 0, db_off_y: 0 };
         let delta = i.extend_size_by_scale(1.1);
         assert_eq!((i.lx, i.ux, i.ly, i.uy), (190 - 209, 190 + 209, 700 - 770, 700 + 770));
         assert_eq!(delta, 418 * 1540 - 381 * 1400);
+    }
+
+    /// Upstream rule (`copyDbLocation` / `dbLocationAt`, OpenROAD #12415): the write-back is the
+    /// placed centre plus the offset recorded at read, so neither the padding nor the pin-density
+    /// scaling shifts the database instance. Before, initial placement wrote the padded, scaled
+    /// lower-left.
+    #[test]
+    fn the_database_goes_back_at_the_recorded_offset() {
+        let mut i = Instance { db: Some(0), ..Instance::default() };
+        i.copy_db_location(Rect { lx: 1000, ly: 2000, ux: 1381, uy: 3400 }, 2, 1, 190);
+        // padded box 620..1571, centre 1095: the database lower-left is 95 to its left
+        assert_eq!((i.lx, i.ux, i.cx(), i.db_off_x, i.db_off_y), (620, 1571, 1095, -95, -700));
+        i.extend_size_by_scale(1.1);
+        assert_eq!(i.db_location_at(i.cx(), i.cy()), (1000, 2000));
+        let (hx, hy) = ((i.ux - i.lx) / 2, (i.uy - i.ly) / 2);
+        let (lx, ly) = (5000 - hx, 7000 - hy);
+        // the old write-back (padded, scaled lower-left) is elsewhere
+        assert_ne!(i.db_location_at(5000, 7000), (lx, ly));
+        assert_eq!(i.db_location_at(5000, 7000), (4905, 6300));
     }
 }

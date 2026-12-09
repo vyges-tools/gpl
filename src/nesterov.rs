@@ -3389,7 +3389,7 @@ fn create_cbk_gcell_gone(m: &crate::timing_driven::EventMaster, pad_left: i32, p
     if m.is_block || m.height > ROW_LIMIT * site_y {
         return None;
     }
-    let inst = crate::placer_base::Instance { db: None, lx: -pad_left * site_x, ly: 0, ux: m.width + pad_right * site_x, uy: m.height, fixed: false, macro_: false, locked: false };
+    let inst = crate::placer_base::Instance { db: None, lx: -pad_left * site_x, ly: 0, ux: m.width + pad_right * site_x, uy: m.height, fixed: false, macro_: false, locked: false, db_off_x: 0, db_off_y: 0 };
     Some((inst, crate::placer_base::Rect { lx: 0, ly: 0, ux: m.width, uy: m.height }))
 }
 
@@ -3502,11 +3502,8 @@ impl Nesterov {
                                 continue;
                             }
                             // `Instance(db_inst)` (`copyDbLocation`: padded) → `GCell(inst)`
-                            let mut inst = crate::placer_base::Instance { db: Some(k), lx: di.bbox.lx, ly: di.bbox.ly, ux: di.bbox.lx + di.bbox.dx(), uy: di.bbox.ly + di.bbox.dy(), fixed: di.fixed, macro_: di.master_is_block, locked: false };
-                            if inst.is_place_instance() {
-                                inst.lx -= pad_left * c.site_x;
-                                inst.ux += pad_right * c.site_x;
-                            }
+                            let mut inst = crate::placer_base::Instance { db: Some(k), fixed: di.fixed, macro_: di.master_is_block, ..Default::default() };
+                            inst.copy_db_location(di.bbox, pad_left, pad_right, c.site_x);
                             (inst, di.bbox, di.group.map(|g| new.groups[g].name.as_str()))
                         }
                         None => {
@@ -3605,15 +3602,7 @@ impl Nesterov {
                     } else {
                         let Some(db) = c.insts[k].db else { continue };
                         let di = &new.insts[db];
-                        let inst = &mut c.insts[k];
-                        inst.lx = di.bbox.lx;
-                        inst.ly = di.bbox.ly;
-                        inst.ux = di.bbox.lx + di.bbox.dx();
-                        inst.uy = di.bbox.ly + di.bbox.dy();
-                        if inst.is_place_instance() {
-                            inst.lx -= pad_left * c.site_x;
-                            inst.ux += pad_right * c.site_x;
-                        }
+                        c.insts[k].copy_db_location(di.bbox, pad_left, pad_right, c.site_x);
                     }
                     let inst = &c.insts[k];
                     let (lx, ly, ux, uy) = (inst.lx, inst.ly, inst.ux, inst.uy);
@@ -4509,8 +4498,9 @@ fn stack_slots(count: usize, center: (i32, i32), dd: (i32, i32), bg: (i32, i32, 
 }
 
 /// Where Nesterov placement put each placed instance: (design instance, lower-left), as
-/// `updateDbGCells` writes it — the density centre less half the (padded) instance, plus the
-/// left padding.
+/// `updateDbGCells` writes it — `dbLocationAt` the density centre: the centre plus the offset
+/// recorded at read (OpenROAD #12415; before, the centre less half the padded, scaled instance,
+/// plus the left padding).
 pub fn placed_locations(c: &Common, nb: &Nesterov) -> Vec<(usize, i32, i32)> {
     let mut out = Vec::new();
     for g in nb.gcells.iter().filter(|g| g.inst.is_some()) {
@@ -4518,7 +4508,8 @@ pub fn placed_locations(c: &Common, nb: &Nesterov) -> Vec<(usize, i32, i32)> {
         let members = if g.members.is_empty() { vec![g.inst.expect("an instance cell")] } else { g.members.clone() };
         for k in members {
             let i = &c.insts[k];
-            out.push((i.db.expect("a placed instance is a design instance"), g.d_cx() - i.dx() / 2 + c.site_x * nb.o.pad_left, g.d_cy() - i.dy() / 2));
+            let (lx, ly) = i.db_location_at(g.d_cx(), g.d_cy());
+            out.push((i.db.expect("a placed instance is a design instance"), lx, ly));
         }
     }
     out
@@ -5350,7 +5341,7 @@ mod tests {
     #[test]
     fn cluster_box_is_the_total_area_at_the_core_aspect() {
         use crate::placer_base::{Instance, Rect};
-        let inst = |lx, ly, ux, uy| Instance { db: None, lx, ly, ux, uy, fixed: false, macro_: false, locked: false };
+        let inst = |lx, ly, ux, uy| Instance { db: None, lx, ly, ux, uy, fixed: false, macro_: false, locked: false, db_off_x: 0, db_off_y: 0 };
         let c = Common { site_x: 1, site_y: 1, insts: vec![inst(0, 0, 10, 10), inst(31, 0, 41, 10)], nets: vec![], pins: 0 };
         let d = Design { core: Rect { lx: 0, ly: 0, ux: 200, uy: 100 }, ..Design::default() };
         // bbox (0,0)-(41,10): centre (20, 5); area 200 at aspect 2 is 20 x 10 — not 41 x 10

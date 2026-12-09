@@ -399,7 +399,7 @@ pub fn clamp_to_core(v: f32, lo: i32, hi: i32, cur: i32) -> i32 {
 
 /// `updateCoordi`: each movable instance's solution clamped to the core ([`clamp_to_core`]),
 /// then to its region's box, as its centre; the database moved with it (`dbSetCenterLocation`:
-/// the placer box's lower-left becomes the database location).
+/// the new centre plus the offset recorded at read).
 pub fn update_coordi(d: &Design, c: &mut Common, ip: &mut Ip, sx: &[f32], sy: &[f32]) {
     for (e, &k) in ip.place.clone().iter().enumerate() {
         if c.insts[k].locked {
@@ -420,7 +420,9 @@ pub fn update_coordi(d: &Design, c: &mut Common, ip: &mut Ip, sx: &[f32], sy: &[
             ny = ny.max(y0).min(y1);
         }
         set_center_location(c, ip, k, nx, ny);
-        let (lx, ly) = (c.insts[k].lx, c.insts[k].ly);
+        // `dbSetLocation`: the centre plus the recorded offset (OpenROAD #12415; before, the
+        // placer box's padded, scaled lower-left)
+        let (lx, ly) = c.insts[k].db_location_at(c.insts[k].cx(), c.insts[k].cy());
         let b = ip.db_bbox[di];
         ip.db_bbox[di] = Rect { lx, ly, ux: lx + b.dx(), uy: ly + b.dy() };
     }
