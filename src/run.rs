@@ -293,7 +293,7 @@ fn nesterov_opts(keys: &BTreeMap<String, String>, flags: &[String], v: &Vars) ->
 pub use crate::nesterov::IoWrite;
 
 /// `checkPlaceIosSupported`: `-place_ios` needs a rectangular die (GPL-0173) and both of the pin
-/// placer's pin layer lists set (GPL-0174).
+/// placer's pin layer lists set (GPL-0174, naming `set_placer_config` since OpenROAD #12386).
 fn check_place_ios_supported(log: &mut Log, d: &Design, v: &Vars) -> Res<()> {
     if !v.place_ios {
         return Ok(());
@@ -302,7 +302,7 @@ fn check_place_ios_supported(log: &mut Log, d: &Design, v: &Vars) -> Res<()> {
         return log.error("GPL", 173, "Concurrent IO placement does not support non-rectangular die. Please drop -place_ios or use a rectangular die.");
     }
     if d.io.pin_layers.0.is_empty() || d.io.pin_layers.1.is_empty() {
-        return log.error("GPL", 174, "-place_ios: pin layers are not set. Set both -io_pin_hor_layers and -io_pin_ver_layers with set_place_config.");
+        return log.error("GPL", 174, "-place_ios: pin layers are not set. Set both -io_pin_hor_layers and -io_pin_ver_layers with set_placer_config.");
     }
     Ok(())
 }
@@ -490,5 +490,17 @@ mod tests {
         for s in [IterationLimit, RevertedAfterDivergence, Diverged, NotRun] {
             assert!(phase2_needed(s), "{s:?}");
         }
+    }
+
+    /// Upstream rule (`checkPlaceIosSupported`, OpenROAD #12386): GPL-0174 names the renamed
+    /// command `set_placer_config` (`set_place_config` is gone, no alias).
+    #[test]
+    fn gpl_174_names_set_placer_config() {
+        let mut log = Log::default();
+        let d = Design::default();
+        let v = Vars { place_ios: true, ..Vars::default() };
+        assert!(check_place_ios_supported(&mut log, &d, &v).is_err());
+        let l = log.lines().join("\n");
+        assert!(l.contains("GPL-0174") && l.contains("with set_placer_config."), "{l}");
     }
 }

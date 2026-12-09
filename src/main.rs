@@ -180,7 +180,7 @@ fn read_io(db: &Db, d: &mut Design) -> Res<()> {
         (g.layer, g.pin_width, g.pin_height, w)
     });
     d.io.die_points = db.die_area_polygon().map_err(e)?.len();
-    // `buildSlotGrid`: the pin placer's slots on what `set_place_config` stored. Without both pin
+    // `buildSlotGrid`: the pin placer's slots on what `set_placer_config` stored. Without both pin
     // layer lists there is no grid; `-place_ios` refuses that first (GPL-0174).
     let pc = vyges_ppl::session::place_config_args(db);
     let widths = |ls: &[String]| ls.iter().map(|l| (l.clone(), db.layer_get_width(l) as i32)).collect::<Vec<_>>();

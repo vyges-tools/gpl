@@ -147,7 +147,7 @@ pub struct IoSetup {
     pub top_grid: Option<(String, i32, i32, i32)>,
     /// The die polygon's point count (`getDieAreaPolygon`): more than 5 is not a rectangle.
     pub die_points: usize,
-    /// `set_place_config`'s pin layers (`PinPlacementSettings`): horizontal, vertical.
+    /// `set_placer_config`'s pin layers (`PinPlacementSettings`): horizontal, vertical.
     pub pin_layers: (Vec<PinLayer>, Vec<PinLayer>),
     /// `IOPlacer::buildSlotGrid` on those settings, in the pin placer's order.
     pub slots: Vec<IoSlot>,
