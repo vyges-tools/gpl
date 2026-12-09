@@ -153,11 +153,14 @@ impl Rudy {
     }
 
     /// `makeGrid`: tiles of the router's size from the die's lower left; the last column and row
-    /// take what the grid leaves of the die (measured from the origin, not the die's corner).
+    /// take what the whole tiles leave of the die's WIDTH/HEIGHT.
+    ///
+    /// ⚠️ OpenROAD #12228: the remainder was the die's absolute upper corner less the tiles, which
+    /// over-stretched the last column/row whenever the die origin is not 0.
     fn make_grid(&mut self) {
         let (glx, gly, gux, guy) = self.die;
-        let x_extra = gux - self.cnt_x * self.tile_size;
-        let y_extra = guy - self.cnt_y * self.tile_size;
+        let x_extra = (gux - glx) - self.cnt_x * self.tile_size;
+        let y_extra = (guy - gly) - self.cnt_y * self.tile_size;
         let n = (self.cnt_x * self.cnt_y) as usize;
         self.rects = Vec::with_capacity(n);
         let mut cur_x = glx;
@@ -218,30 +221,43 @@ impl Rudy {
         out
     }
 
-    /// `visitNetTiles`: a net's box (skipped when inverted or of no area) deposits
-    /// `hpwl · wire_width / area` (float, the area converted) in each tile it strictly overlaps,
-    /// scaled by the share of the tile it covers, times 100.
+    /// `visitNetTiles` (as of OpenROAD #12228): a net's box deposits `hpwl · wire_width / area` in
+    /// each tile it touches, scaled by the share of the tile it covers, times 100.
+    ///
+    /// Rules, in upstream's order:
+    /// - an inverted box is skipped, and so is one with hpwl 0 (every terminal on one point);
+    /// - `hpwl` is taken from the box AS GIVEN; then a box narrower than one wire is grown to
+    ///   `wire_width` up/right (a LINE net is one wire — it used to deposit nothing), and pushed
+    ///   back inside the die when that growth leaves the top/right edge;
+    /// - the first tile index is clamped to the last column/row too (that tile owns the die
+    ///   remainder), and a tile is visited when it merely TOUCHES the box (closed test; it then
+    ///   receives 0).
     fn visit_net_tiles(&mut self, (xl, yl, xh, yh): (i32, i32, i32, i32), mut visit: impl FnMut(&mut Rudy, usize, f32)) {
         if xl > xh || yl > yh {
             return;
         }
-        let net_area = i64::from(xh - xl) * i64::from(yh - yl);
-        if net_area == 0 {
+        let hpwl = ((xh - xl) + (yh - yl)) as f32;
+        if hpwl == 0.0 {
             return;
         }
-        let hpwl = ((xh - xl) + (yh - yl)) as f32;
+        let (mut xl, mut yl, mut xh, mut yh) = (xl, yl, xh.max(xl + self.wire_width), yh.max(yl + self.wire_width));
+        let (glx, gly, gux, guy) = self.die;
+        let (mx, my) = (0.min(gux - xh), 0.min(guy - yh));
+        (xl, xh, yl, yh) = (xl + mx, xh + mx, yl + my, yh + my);
+        let net_area = i64::from(xh - xl) * i64::from(yh - yl);
         let net_congestion = (hpwl * self.wire_width as f32) / net_area as f32;
-        let (glx, gly) = (self.die.0, self.die.1);
-        let min_x = 0.max((xl - glx) / self.tile_size);
+        // `std::clamp(v, 0, cnt - 1)`, evaluated as the C++ does when cnt is 0 (no panic).
+        let first = |v: i32, cnt: i32| if v < 0 { 0 } else { v.min(cnt - 1) };
+        let min_x = first((xl - glx) / self.tile_size, self.cnt_x);
         let max_x = (self.cnt_x - 1).min((xh - glx) / self.tile_size);
-        let min_y = 0.max((yl - gly) / self.tile_size);
+        let min_y = first((yl - gly) / self.tile_size, self.cnt_y);
         let max_y = (self.cnt_y - 1).min((yh - gly) / self.tile_size);
         for x in min_x..=max_x {
             for y in min_y..=max_y {
                 let i = self.at(x, y);
                 let (tl, tb, tr, tt) = self.rects[i];
-                // `Rect::overlaps`: strict on every side
-                if !(tr > xl && tl < xh && tt > yl && tb < yh) {
+                // `Rect::intersects`: closed on every side
+                if !(tr >= xl && tl <= xh && tt >= yl && tb <= yh) {
                     continue;
                 }
                 let inter = i64::from(xh.min(tr) - xl.max(tl)) * i64::from(yh.min(tt) - yl.max(tb));
@@ -729,15 +745,100 @@ mod tests {
         assert_eq!(r.rects, vec![(0, 0, 100, 100), (0, 100, 100, 200), (100, 0, 250, 100), (100, 100, 250, 200)]);
     }
 
-    /// Rule (`visitNetTiles`): a tile only touched by the box gets nothing (strict overlap); a box
-    /// of no area deposits nothing; an inverted box is skipped.
+    /// Rule (`visitNetTiles`): a tile only touched by the box gets nothing; a point net (hpwl 0)
+    /// deposits nothing; an inverted box is skipped.
     #[test]
-    fn rudy_deposits_on_strict_overlap_only() {
+    fn rudy_deposits_by_covered_share() {
         let mut r = Rudy::new(&inputs());
-        r.calculate(&[(10, 0); 4], &[(0, 0, 100, 50), (10, 10, 10, 90), (i32::MAX, i32::MAX, i32::MIN, i32::MIN)]);
+        r.calculate(&[(10, 0); 4], &[(0, 0, 100, 50), (10, 10, 10, 10), (i32::MAX, i32::MAX, i32::MIN, i32::MIN)]);
         // hpwl 150 · 62 / 5000 = 1.86, half the tile, times 100
         assert_eq!(r.demand[0], 1.86f32 * 0.5 * 100.0);
         assert_eq!(&r.demand[1..], &[0.0, 0.0, 0.0]);
+    }
+
+    // ── OpenROAD #12228 (grt `Rudy`, ported from TestGlobalRouter.cpp's Rudy* cases, on a
+    //    constructed grid: 8×8 tiles of 100 over an 850 die, so the last column/row is 150) ─────
+
+    const WW: i32 = 10;
+
+    fn grid8(die: (i32, i32, i32, i32)) -> Rudy {
+        let mut r = Rudy::new(&RudyInputs { die, x_grids: 8, y_grids: 8, tile_size: 100, pitches: vec![] });
+        r.wire_width = WW;
+        r
+    }
+
+    fn demand_of(r: &mut Rudy, net: (i32, i32, i32, i32)) -> Vec<f32> {
+        r.calculate(&[(10, 0); 64], &[net]);
+        r.demand.clone()
+    }
+
+    /// Wire area a net put down: demand is per tile area, and the last column/row is bigger.
+    fn wire_area(r: &Rudy) -> f32 {
+        r.demand.iter().zip(&r.rects).map(|(d, t)| d / 100.0 * ((t.2 - t.0) * (t.3 - t.1)) as f32).sum()
+    }
+
+    /// Upstream rule: a LINE net (terminals aligned) is one wire: it deposits `hpwl · wire_width`
+    /// of wire area, each tile its length share. Before #12228 it deposited nothing.
+    #[test]
+    fn rudy_line_net_deposits_its_wire_per_tile() {
+        let mut r = grid8((0, 0, 850, 850));
+        for net in [(150, 250, 650, 250), (350, 150, 350, 650), (150, 150, 550, 450)] {
+            let d = demand_of(&mut r, net);
+            let hpwl = ((net.2 - net.0) + (net.3 - net.1)) as f32;
+            assert!(d.iter().filter(|&&v| v > 0.0).count() > 1, "{net:?}");
+            assert!((wire_area(&r) - hpwl * WW as f32).abs() <= hpwl * WW as f32 * 1e-5, "{net:?}");
+        }
+        // The horizontal line: tile (1,2) holds 50 of its 500, tile (2,2) 100.
+        let d = demand_of(&mut r, (150, 250, 650, 250));
+        assert_eq!(d[r.at(1, 2)], 50.0 * WW as f32 / 10000.0 * 100.0);
+        assert_eq!(d[r.at(2, 2)], 100.0 * WW as f32 / 10000.0 * 100.0);
+    }
+
+    /// Upstream rule: a line is the limit of a thin rectangle — `hpwl` is taken before the growth.
+    #[test]
+    fn rudy_line_net_is_the_limit_of_a_thin_rectangle() {
+        let mut r = grid8((0, 0, 850, 850));
+        demand_of(&mut r, (20, 500, 780, 500));
+        let aligned: f32 = r.demand.iter().sum();
+        demand_of(&mut r, (20, 500, 780, 501));
+        let almost: f32 = r.demand.iter().sum();
+        assert!(aligned > 0.0);
+        assert!((aligned - almost).abs() <= almost * 2e-3, "{aligned} vs {almost}");
+    }
+
+    /// Upstream rule: a tile boundary belongs to the tile above / to the right, so a line ON it
+    /// deposits exactly what it does 1 DBU inside that tile.
+    #[test]
+    fn rudy_line_on_a_tile_boundary_goes_to_one_tile() {
+        let mut r = grid8((0, 0, 850, 850));
+        let on = demand_of(&mut r, (150, 200, 650, 200));
+        assert!(on[r.at(3, 2)] > 0.0 && on[r.at(3, 1)] == 0.0, "the row above owns it");
+        assert_eq!(on, demand_of(&mut r, (150, 201, 650, 201)));
+        assert_eq!(demand_of(&mut r, (200, 150, 200, 650)), demand_of(&mut r, (201, 150, 201, 650)));
+    }
+
+    /// Upstream rule (`makeGrid`): the tiles cover a die not at the origin exactly.
+    #[test]
+    fn rudy_grid_covers_a_die_off_the_origin() {
+        let r = grid8((-200, -200, 650, 650));
+        assert_eq!(r.rects[0].0, -200);
+        assert_eq!(r.rects[0].1, -200);
+        let last = r.rects[r.at(7, 7)];
+        assert_eq!((last.2, last.3), (650, 650));
+    }
+
+    /// Upstream rule: a net starting in the remainder strip (past the last whole tile) lands in the
+    /// last column/row, and a line on — or growing past — the top/right die edge is pushed back
+    /// inside; every one keeps its whole `hpwl · wire_width`.
+    #[test]
+    fn rudy_nets_on_the_die_remainder_and_edge_keep_their_wire() {
+        let mut r = grid8((0, 0, 850, 850));
+        for net in [(825, 150, 825, 825), (150, 825, 825, 825), (810, 150, 825, 825),
+                    (850, 150, 850, 825), (150, 850, 825, 850), (845, 150, 845, 825)] {
+            demand_of(&mut r, net);
+            let want = ((net.2 - net.0) + (net.3 - net.1)) as f32 * WW as f32;
+            assert!((wire_area(&r) - want).abs() <= want * 1e-4, "{net:?}: {} vs {want}", wire_area(&r));
+        }
     }
 
     /// Rule (`getResourceReductions`): blockage = min(red / cap, 1), and 1 at zero capacity; the
