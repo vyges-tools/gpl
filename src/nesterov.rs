@@ -2638,6 +2638,56 @@ impl Nesterov {
         self.wl_coef_y = c * self.base_wl_coef;
     }
 
+    /// `NesterovBase::spreadStackedGCells` (OpenROAD #12408 + #12411, in the b6cfa691 pin), run
+    /// for each region before its `initDensity1`: cells that would feel identical forces are
+    /// pulled apart.
+    /// - Each movable, unlocked instance cell is first moved inside the grid
+    ///   (`updateDensityCoordiLayoutInside`), then keyed by its density centre, its density size
+    ///   and its pins as (net, offset x, offset y), sorted — a net of one pin left out. Only the
+    ///   key's equality matters: each stack is placed on its own.
+    /// - A stack of n ≥ 2 goes on a near-square grid: ceil(√n) columns, ⌈n / columns⌉ rows; the
+    ///   pitch is the cell's density size, cut to the region size over the columns (rows), at
+    ///   least 1. The grid is centred on the stack, then clamped into the region (from its low
+    ///   edge when it cannot fit). Cell i (in the region's cell order) goes to the centre of slot
+    ///   (i mod columns, i div columns) and is moved inside the grid again.
+    /// - GPL-0132 counts the cells of every stack spread.
+    fn spread_stacked_gcells(&mut self, log: &mut Log, b: usize) {
+        let mut pin_net = vec![usize::MAX; self.gpins.len()];
+        for (ni, net) in self.gnets.iter().enumerate() {
+            for &p in &net.pins {
+                pin_net[p] = ni;
+            }
+        }
+        type Key = (i32, i32, i32, i32, Vec<(usize, i32, i32)>);
+        let mut stacks: std::collections::BTreeMap<Key, Vec<usize>> = std::collections::BTreeMap::new();
+        for i in 0..self.nbs[b].cells.len() {
+            let gi = self.nbs[b].cells[i];
+            if !(self.gcells[gi].is_instance() && !self.gcells[gi].locked) {
+                continue;
+            }
+            self.update_density_coordi_layout_inside(b, i);
+            let g = &self.gcells[gi];
+            let pins = stack_pins(g.pins.iter().filter(|&&p| pin_net[p] != usize::MAX).map(|&p| (pin_net[p], self.gnets[pin_net[p]].pins.len(), self.gpins[p].off_x, self.gpins[p].off_y)));
+            stacks.entry((g.d_cx(), g.d_cy(), g.d_dx(), g.d_dy(), pins)).or_default().push(i);
+        }
+        let mut spread_count = 0usize;
+        let bg = (self.nbs[b].bg.lx, self.nbs[b].bg.ly, self.nbs[b].bg.ux, self.nbs[b].bg.uy);
+        for (key, cells) in &stacks {
+            if cells.len() < 2 {
+                continue;
+            }
+            spread_count += cells.len();
+            let slots = stack_slots(cells.len(), (key.0, key.1), (key.2, key.3), bg);
+            for (&i, &(x, y)) in cells.iter().zip(&slots) {
+                self.set_density_center(b, i, x, y);
+                self.update_density_coordi_layout_inside(b, i);
+            }
+        }
+        if spread_count > 0 {
+            log.info("GPL", 132, format!("Spread {spread_count} movable instances that started at the same location as another."));
+        }
+    }
+
     /// `initDensity1`: every cell inside the grid, the four coordinate slots at its density
     /// centre, the bins, the first HPWL, the field, the base WA coefficient and the overflow.
     fn init_density1(&mut self, b: usize) {
@@ -2772,6 +2822,7 @@ impl Nesterov {
         let mut total_sum_overflow = 0.0f32;
         let mut total_base_wl_coef = 0.0f32;
         for b in 0..self.nbs.len() {
+            self.spread_stacked_gcells(log, b);
             self.init_density1(b);
             total_sum_overflow += self.nbs[b].sum_overflow;
             total_base_wl_coef += self.nbs[b].base_wl_coef_nb;
@@ -4414,6 +4465,30 @@ impl Nesterov {
     }
 }
 
+/// A cell's pins as `spreadStackedGCells` keys them: (net, offset x, offset y) for each pin on a
+/// net of more than one pin (`(net, pins on the net, offset x, offset y)` in), sorted.
+fn stack_pins(pins: impl Iterator<Item = (usize, usize, i32, i32)>) -> Vec<(usize, i32, i32)> {
+    let mut out: Vec<(usize, i32, i32)> = pins.filter(|&(_, n, _, _)| n > 1).map(|(net, _, x, y)| (net, x, y)).collect();
+    out.sort_unstable();
+    out
+}
+
+/// The slot centres `spreadStackedGCells` gives a stack of `count` cells centred at `center`,
+/// each of density size `dd`, in the region `bg` (lx, ly, ux, uy), in the stack's order.
+fn stack_slots(count: usize, center: (i32, i32), dd: (i32, i32), bg: (i32, i32, i32, i32)) -> Vec<(i32, i32)> {
+    let count = count as i32;
+    let cols = f64::from(count).sqrt().ceil() as i32;
+    let rows = (count + cols - 1) / cols;
+    let (region_dx, region_dy) = (bg.2 - bg.0, bg.3 - bg.1);
+    let pitch_x = dd.0.min(region_dx / cols).max(1);
+    let pitch_y = dd.1.min(region_dy / rows).max(1);
+    let (grid_dx, grid_dy) = (cols * pitch_x, rows * pitch_y);
+    // a region narrower than one DBU per slot: the grid starts at its low edge
+    let grid_lx = (center.0 - grid_dx / 2).clamp(bg.0, bg.0.max(bg.2 - grid_dx));
+    let grid_ly = (center.1 - grid_dy / 2).clamp(bg.1, bg.1.max(bg.3 - grid_dy));
+    (0..count).map(|k| (grid_lx + (k % cols) * pitch_x + pitch_x / 2, grid_ly + (k / cols) * pitch_y + pitch_y / 2)).collect()
+}
+
 /// Where Nesterov placement put each placed instance: (design instance, lower-left), as
 /// `updateDbGCells` writes it — the density centre less half the (padded) instance, plus the
 /// left padding.
@@ -5079,6 +5154,33 @@ mod tests {
         assert_eq!(step_length_rule(0.5, 1.0, 1.0), (1.0, false, false), "over 0.95 of the old");
         assert_eq!(step_length_rule(0.5, 0.001, 1.0), (0.01, false, false), "clamped");
         assert_eq!(step_length_rule(0.5, 0.2, 1.0), (0.2, true, false));
+    }
+
+    /// Upstream rule (`spreadStackedGCells`, OpenROAD #12408/#12411): a stack of 5 goes on a 3 x 2
+    /// grid one cell pitch apart, centred on the stack; in a region too narrow for the columns the
+    /// pitch shrinks, and the grid is clamped into the region.
+    #[test]
+    fn a_stack_is_spread_on_a_near_square_grid() {
+        let s = stack_slots(5, (1000, 1000), (100, 200), (0, 0, 10000, 10000));
+        assert_eq!(s, vec![(900, 900), (1000, 900), (1100, 900), (900, 1100), (1000, 1100)]);
+        // 9 cells, 250 wide for 3 columns: pitch 83, grid 249 wide, clamped to start at 0
+        let s = stack_slots(9, (20, 5000), (100, 200), (0, 0, 250, 10000));
+        assert_eq!(&s[..4], &[(41, 4800), (124, 4800), (207, 4800), (41, 5000)]);
+        // 2 DBU for 3 columns: pitch 1 and a grid wider than the region, from its low edge
+        let s = stack_slots(9, (1, 1), (100, 100), (0, 0, 2, 2));
+        assert_eq!(&s[..3], &[(0, 0), (1, 0), (2, 0)]);
+    }
+
+    /// Upstream rule (`spreadStackedGCells` keys, #12411 + d63f311de6): cells stack only with the
+    /// same nets at the same pin offsets; a net of one pin is ignored and the pin order is not.
+    #[test]
+    fn stacked_cells_need_identical_pins() {
+        let a = stack_pins([(7, 3, 10, 0), (2, 2, -5, 0), (9, 1, 0, 0)].into_iter());
+        let b = stack_pins([(2, 2, -5, 0), (7, 3, 10, 0)].into_iter());
+        assert_eq!(a, b);
+        assert_eq!(a, vec![(2, -5, 0), (7, 10, 0)]);
+        let c = stack_pins([(2, 2, -5, 0), (7, 3, 11, 0)].into_iter());
+        assert_ne!(a, c);
     }
 
     /// Upstream rule (`CpuFftBackend` at the f11b4276 pin, #12051): `wx = PI * i / binCntX`; `wy =
