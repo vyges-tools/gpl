@@ -2,7 +2,7 @@
 
 Global placement. The engine builds the placer's view of the design — instances, nets, pins,
 regions, the sites a placement may not use — runs the initial placement (rounds of a
-bound-to-bound net model solved by BiCGSTAB, in exactly the arithmetic order of the reference
+bound-to-bound net model solved by conjugate gradient, in exactly the arithmetic order of the reference
 solver) and then the Nesterov electrostatic placement, so every coordinate matches bit for bit.
 
 ```sh

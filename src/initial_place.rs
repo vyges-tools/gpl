@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Initial placement: `InitialPlace::doBicgstabPlace` — every movable instance at a start point,
-//! then up to `maxIter` rounds of the bound-to-bound net model solved by BiCGSTAB, x then y.
+//! Initial placement: `InitialPlace::doConjugateGradientPlace` — every movable instance at a start
+//! point, then up to `maxIter` rounds of the bound-to-bound net model solved by conjugate gradient,
+//! x then y.
 //!
 //! One function per reference function, in call order:
 //! - [`pins`] — the placer's pins as `PlacerBaseCommon` makes them (`Pin::updateCoordi`: an
 //!   instance terminal at its shapes' centre, rotated with the instance about the master centre);
 //! - [`place_insts_initial_positions`] — region centre, database location, or core centre;
 //! - per round: [`update_pin_info`] (each net's min/max pins), [`create_sparse_matrix`] (the B2B
-//!   triplets and right-hand sides), [`crate::bicgstab::bicgstab`] for x then y, the
+//!   triplets and right-hand sides), [`crate::solver::solve_axis`] for x then y, the
 //!   `[InitialPlace]` line (residual, HPWL of the DATABASE as it stands), [`update_coordi`].
 
-use crate::bicgstab::{self, Csr};
+use crate::solver::{self, Csr};
 use crate::log::Log;
 use crate::placer_base::{Common, Design, Rect, Vars};
 
@@ -385,18 +386,27 @@ pub fn hpwl(d: &Design, c: &Common, ip: &Ip, v: &Vars) -> i64 {
     total
 }
 
-/// `updateCoordi`: each movable instance's solution, truncated, clamped to the core (and its
-/// region's box), as its centre; the database moved with it (`dbSetCenterLocation`: the placer
-/// box's lower-left becomes the database location).
+/// `clamp_to_core` of `updateCoordi` (OpenROAD #12397): the solution is clamped to the core in
+/// double BEFORE the conversion to an integer (which truncates), and a non-finite solution keeps
+/// the current coordinate. (Before: truncated first, then clamped; a NaN became 0.)
+pub fn clamp_to_core(v: f32, lo: i32, hi: i32, cur: i32) -> i32 {
+    if v.is_finite() {
+        f64::from(v).clamp(f64::from(lo), f64::from(hi)) as i32
+    } else {
+        cur
+    }
+}
+
+/// `updateCoordi`: each movable instance's solution clamped to the core ([`clamp_to_core`]),
+/// then to its region's box, as its centre; the database moved with it (`dbSetCenterLocation`:
+/// the placer box's lower-left becomes the database location).
 pub fn update_coordi(d: &Design, c: &mut Common, ip: &mut Ip, sx: &[f32], sy: &[f32]) {
     for (e, &k) in ip.place.clone().iter().enumerate() {
         if c.insts[k].locked {
             continue;
         }
-        let mut nx = sx[e] as i32;
-        let mut ny = sy[e] as i32;
-        nx = nx.max(d.core.lx).min(d.core.ux);
-        ny = ny.max(d.core.ly).min(d.core.uy);
+        let mut nx = clamp_to_core(sx[e], d.core.lx, d.core.ux, c.insts[k].cx());
+        let mut ny = clamp_to_core(sy[e], d.core.ly, d.core.uy, c.insts[k].cy());
         let di = c.insts[k].db.expect("a placed instance is a design instance");
         if let Some(r) = d.insts[di].group.and_then(|g| d.groups[g].region) {
             let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
@@ -416,8 +426,8 @@ pub fn update_coordi(d: &Design, c: &mut Common, ip: &mut Ip, sx: &[f32], sy: &[
     }
 }
 
-/// `doBicgstabPlace`: GPL-0005, the start points, then the rounds.
-pub fn do_bicgstab_place(log: &mut Log, d: &Design, c: &mut Common, v: &Vars, vars: &IpVars) -> Ip {
+/// `doConjugateGradientPlace`: GPL-0005, the start points, then the rounds.
+pub fn do_conjugate_gradient_place(log: &mut Log, d: &Design, c: &mut Common, v: &Vars, vars: &IpVars) -> Ip {
     log.info("GPL", 5, "---- Execute Conjugate Gradient Initial Placement.");
     let mut ip = pins(d, c, v);
     place_insts_initial_positions(log, d, c, &mut ip, vars);
@@ -426,12 +436,13 @@ pub fn do_bicgstab_place(log: &mut Log, d: &Design, c: &mut Common, v: &Vars, va
         let (mut sx, mut sy) = create_sparse_matrix(c, &ip, vars);
         let n = ip.place.len();
         let mx = Csr::from_triplets(n, &sx.triplets);
-        let ex = bicgstab::cpu_sparse_solve_axis(&mx, &sx.rhs, &mut sx.x, vars.max_solver_iter);
+        let ex = solver::solve_axis(&mx, &sx.rhs, &mut sx.x, vars.max_solver_iter);
         let my = Csr::from_triplets(n, &sy.triplets);
-        let ey = bicgstab::cpu_sparse_solve_axis(&my, &sy.rhs, &mut sy.x, vars.max_solver_iter);
+        let ey = solver::solve_axis(&my, &sy.rhs, &mut sy.x, vars.max_solver_iter);
         log.trace(format!("VYGIPS|{iter}|x|{}|{:08x}|{}|{:016x}", ex.iterations, ex.error.to_bits(), if ex.converged { 0 } else { 2 }, fnv(&sx.x)));
         log.trace(format!("VYGIPS|{iter}|y|{}|{:08x}|{}|{:016x}", ey.iterations, ey.error.to_bits(), if ey.converged { 0 } else { 2 }, fnv(&sy.x)));
-        if ex.error.is_nan() || ey.error.is_nan() {
+        // GPL-0325 on a non-finite error (#12397; NaN only before)
+        if !ex.error.is_finite() || !ey.error.is_finite() {
             log.warn("GPL", 325, format!("Conjugate gradient initial placement solver failed at iteration {iter}. "));
             break;
         }
@@ -468,5 +479,18 @@ mod tests {
         assert_eq!(orient_point("MYR90", 1, 2), (-2, -1));
         assert_eq!(orient_point("MXR90", 1, 2), (2, 1));
         assert_eq!(orient_point("MX", 1, 2), (1, -2));
+    }
+
+    /// Upstream rule (`updateCoordi`, #12397): clamp in double, then truncate; a non-finite value
+    /// keeps the current coordinate. For finite values in range the two orders agree; NaN and
+    /// infinity used to become 0 or the saturated integer and then a core edge.
+    #[test]
+    fn the_solution_is_clamped_before_it_is_truncated() {
+        assert_eq!(clamp_to_core(f32::NAN, 100, 200, 150), 150);
+        assert_eq!(clamp_to_core(f32::INFINITY, 100, 200, 150), 150);
+        assert_eq!(clamp_to_core(-0.5, -1, 10, 3), 0);
+        assert_eq!(clamp_to_core(-1.5, -1, 10, 3), -1);
+        assert_eq!(clamp_to_core(1e30, 0, 10, 3), 10);
+        assert_eq!(clamp_to_core(5.9, 0, 10, 3), 5);
     }
 }

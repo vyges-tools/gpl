@@ -6,7 +6,7 @@
 //! - [`run`]: the command and `doInitialPlace`, a thin sequencer of the stages in their order.
 //! - [`placer_base`]: the placer's construction — `PlacerBaseCommon` and one `PlacerBase` per
 //!   region.
-//! - [`initial_place`]: the bound-to-bound initial placement, solved by [`bicgstab`].
+//! - [`initial_place`]: the bound-to-bound initial placement, solved by conjugate gradient ([`solver`]).
 //! - [`log`]: the output lines and how a run stops.
 //! - [`ooura`]: the 2-D cosine/sine transforms of the density solver.
 
@@ -14,7 +14,6 @@
 // library too, and its `vyges_gpl::…` paths resolve here.
 extern crate self as vyges_gpl;
 
-pub mod bicgstab;
 pub mod core_math_erff;
 #[cfg(feature = "cli")]
 pub mod db_router;
@@ -29,6 +28,7 @@ pub mod order;
 pub mod placer_base;
 pub mod route_base;
 pub mod run;
+pub mod solver;
 pub mod timing_driven;
 
 /// A stage boundary for the time-and-memory table (`VYGES_RSZ_STAGES`): the resizer's stamp,

@@ -322,7 +322,7 @@ fn do_initial_place(log: &mut Log, d: &Design, v: &Vars, ipv: &IpVars, skip_nest
         log.warn("GPL", 123, "No placeable instances in the top-level region. Removing it.");
         bases.remove(0);
     }
-    let ip = initial_place::do_bicgstab_place(log, d, &mut common, v, ipv);
+    let ip = initial_place::do_conjugate_gradient_place(log, d, &mut common, v, ipv);
     Ok(Outcome::InitiallyPlaced(common, bases, ip, skip_nesterov))
 }
 
@@ -378,7 +378,7 @@ fn do_incremental_place(log: &mut Log, d: &Design, v: &Vars, ipv: &IpVars, o: ne
     locked.max_iter = 600;
     // doInitialPlace on the placer that exists: no construction, no GPL-0123.
     check_place_ios_supported(log, d, v)?;
-    let mut ip = initial_place::do_bicgstab_place(log, d, &mut common, v, ipv);
+    let mut ip = initial_place::do_conjugate_gradient_place(log, d, &mut common, v, ipv);
     let mut np = nesterov::init_nesterov_place(log, d, &mut common, &mut ip, &bases, &locked)?;
     // The placer built (and initialised) before its first pass, so the fillers can be
     // redistributed first (upstream 83f93bdef69).
