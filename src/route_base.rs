@@ -721,9 +721,29 @@ fn top_averages(desc: &[f64]) -> [f64; 4] {
     [sums[0] / (0.005 * n).ceil(), sums[1] / (0.010 * n).ceil(), sums[2] / (0.020 * n).ceil(), sums[3] / (0.050 * n).ceil()]
 }
 
+/// `scaleInflationToBudget`'s budget: the movable area times the inflation share, multiplied in
+/// FLOAT and only then widened to double. Upstream rule: the reference multiplies an int64 area by
+/// a float share there, so the area is converted to float first (C++'s usual conversions); the
+/// cell-inflation pass after a timing-driven repair spells its product in double, and keeps it.
+pub fn inflation_budget(original_movable_area: i64, max_inflation_total: f32) -> f64 {
+    f64::from(original_movable_area as f32 * max_inflation_total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Upstream rule (`scaleInflationToBudget`): the budget is an int64 area times a float share,
+    /// which C++ multiplies in float (the area converted to float first), then widens to double. A
+    /// product taken in double differs as soon as the area needs more than 24 bits.
+    #[test]
+    fn the_inflation_budget_is_a_float_product() {
+        // 2^24 + 1 is not a float: it rounds to 2^24
+        let area = 16_777_217i64;
+        let got = inflation_budget(area, 0.3);
+        assert_eq!(got, f64::from(16_777_216f32 * 0.3f32));
+        assert_ne!(got, area as f64 * f64::from(0.3f32), "a double product");
+    }
 
     fn inputs() -> RudyInputs {
         RudyInputs { die: (0, 0, 250, 200), x_grids: 2, y_grids: 2, tile_size: 100, pitches: vec![100, 100] }

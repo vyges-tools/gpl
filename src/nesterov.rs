@@ -4339,7 +4339,7 @@ impl Nesterov {
         if rb.original_movable_area <= 0 {
             return false;
         }
-        let budget = rb.original_movable_area as f64 * f64::from(rb.vars.max_inflation_total);
+        let budget = crate::route_base::inflation_budget(rb.original_movable_area, rb.vars.max_inflation_total);
         let spent = rb.total_inflation() as f64;
         let allowed = (budget / 6.0).min(budget - spent);
         let mut wanted = 0.0f64;
