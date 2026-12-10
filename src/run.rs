@@ -160,13 +160,13 @@ pub fn global_placement(log: &mut Log, d: &Design, args: &[String], threads: Thr
             let mut td = td_state(&keys, &flags)?;
             // `initNesterovPlace`: the virtual clock tree's skew fraction, clamped (GPL-0165)
             if flags.iter().any(|x| x == "-virtual_cts") {
-                let mut f = match keys.get("-virtual_cts_max_skew_fraction") {
+                let given = match keys.get("-virtual_cts_max_skew_fraction") {
                     Some(s) => s.trim().parse::<f32>().or_else(|_| refuse(format!("-virtual_cts_max_skew_fraction {s}: not a number")))?,
                     None => 0.10,
                 };
-                if f < 0.0 || f > 1.0 {
-                    log.warn("GPL", 165, format!("virtual_cts_max_skew_fraction {f} out of range [0, 1]; clamping."));
-                    f = f.clamp(0.0, 1.0);
+                let (f, clamped) = crate::timing_driven::clamp_virtual_cts_skew_fraction(given);
+                if clamped {
+                    log.warn("GPL", 165, format!("virtual_cts_max_skew_fraction {given} out of range [0, 1]; clamping."));
                 }
                 if let Some(t) = td.as_mut() {
                     t.virtual_cts = Some(f);

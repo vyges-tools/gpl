@@ -137,6 +137,19 @@ pub fn compute_timing_net_weight(net_slack: f32, slack_min: f32, slack_max: f32,
     1.0 + (net_weight_max - 1.0) * criticality
 }
 
+/// `Replace::initNesterovPlace`'s `-virtual_cts_max_skew_fraction`: outside [0, 1] it is clamped
+/// into the range, and the caller warns (GPL-0165). Returns the fraction and whether it was
+/// clamped (a NaN is neither below 0 nor above 1, so it passes through, as the reference's test).
+// The two comparisons, not a range test: a NaN must pass through unclamped, as in the reference.
+#[allow(clippy::manual_range_contains)]
+pub fn clamp_virtual_cts_skew_fraction(fraction: f32) -> (f32, bool) {
+    if fraction < 0.0 || fraction > 1.0 {
+        (fraction.clamp(0.0, 1.0), true)
+    } else {
+        (fraction, false)
+    }
+}
+
 /// fmt's `{}` for a float: the shortest form, an exponent from 1e16 or below 1e-4.
 pub fn fmt_float(v: f32) -> String {
     let a = v.abs();
@@ -215,6 +228,70 @@ mod tests {
         let s = vec![("a".to_string(), 2.0), ("b".to_string(), 1.0), ("c".to_string(), 1.0), ("d".to_string(), 3.0)];
         assert_eq!(worst_slack_nets(&s, 50.0), vec![1, 2]);
         assert_eq!(worst_slack_nets(&s, 10.0), vec![1]);
+    }
+
+    /// Upstream rule (timing_driven_test, ReweightsAtTheDefaultOverflows and
+    /// ReweightsAtTheConfiguredOverflows, OpenROAD #12635): over a placement whose overflow falls a
+    /// little each iteration, the nets are reweighted once per configured overflow, at the first
+    /// iteration whose overflow (a rounded percent) is below it while the iteration before is still
+    /// at or above it. The default schedule (64, 20) reweights twice; seven overflows, seven times.
+    #[test]
+    fn reweights_once_per_overflow_at_the_first_iteration_below_it() {
+        // 0.95 falling 0.007 an iteration: the rounded percent moves at most one a step, so every
+        // overflow is crossed on a step of its own.
+        let trace: Vec<f32> = (0..).map(|i| 0.95f32 - 0.007 * i as f32).take_while(|&o| o > 0.10).collect();
+        let pct = |o: f32| (o * 100.0).round() as i32;
+        for given in [vec![64, 20], vec![80, 70, 60, 50, 40, 30, 20]] {
+            let mut s = TdState::new(&given);
+            let fired_at: Vec<usize> = trace.iter().enumerate().filter_map(|(i, &o)| s.is_overflow_trigger(o).then_some(i)).collect();
+            assert_eq!(fired_at.len(), given.len(), "one reweight per overflow {given:?}");
+            for (&i, &o) in fired_at.iter().zip(&given) {
+                assert!(i >= 1, "overflow {o}");
+                assert!(pct(trace[i]) < o, "overflow {o}: fired at {}", trace[i]);
+                assert!(pct(trace[i - 1]) >= o, "overflow {o}: the iteration before was already below");
+            }
+        }
+    }
+
+    /// Upstream rule (timing_driven_test ReweightingFavorsTheCriticalNets, OpenROAD #12635): at a
+    /// reweight the worst net takes the full weight, the weight never rises as the slack improves,
+    /// and about the given share of the nets (within 5 points, at 10 % and at 100 %) is weighted
+    /// above 1. Composed as the placer's reweight composes these helpers (`timing_weights`): the
+    /// worst set, its ramp anchor, then every net below the set's best slack on the ramp.
+    #[test]
+    fn the_weights_favor_the_critical_nets() {
+        // 286 nets (simple01-td's count), distinct slacks from -0.3 ns, in a scrambled block order
+        // (97 is coprime with 286, so i * 97 mod 286 is a permutation).
+        let n = 286usize;
+        let slacks: Vec<(String, f32)> = (0..n).map(|i| (format!("n{i}"), -0.3e-9 + ((i * 97) % n) as f32 * 0.01e-9)).collect();
+        let max_weight = 5.0f32;
+        for pct in [10.0f32, 100.0] {
+            let worst = worst_slack_nets(&slacks, pct);
+            let anchor = slack_ramp_anchor_index(worst.len(), pct);
+            let slack_min = slacks[worst[anchor]].1;
+            let slack_max = slacks[*worst.last().expect("a worst net")].1;
+            let mut nets: Vec<(f32, f32)> = slacks.iter().map(|&(_, s)| (s, if s < slack_max { compute_timing_net_weight(s, slack_min, slack_max, max_weight) } else { 1.0 })).collect();
+            nets.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("finite slacks"));
+            assert_eq!(nets[0].1, max_weight, "nets percentage {pct}: the worst net");
+            for w in nets.windows(2) {
+                assert!(w[1].1 <= w[0].1, "nets percentage {pct}: weight rises at slack {}", w[1].0);
+            }
+            let weighted = nets.iter().filter(|x| x.1 > 1.0).count();
+            let share = 100.0 * weighted as f64 / n as f64;
+            assert!((share - f64::from(pct)).abs() <= 5.0, "nets percentage {pct}: {share:.1} % weighted");
+        }
+    }
+
+    /// Upstream rule (timing_driven_test VirtualCtsClampsTheSkewFraction, OpenROAD #12635): a skew
+    /// fraction above 1 is used as exactly 1 (the run then matches one given 1) and is warned about
+    /// (GPL-0165); below 0 it is 0, warned; inside [0, 1] it is kept, unwarned.
+    #[test]
+    fn the_skew_fraction_is_clamped_into_zero_to_one() {
+        assert_eq!(clamp_virtual_cts_skew_fraction(2.0), (1.0, true));
+        assert_eq!(clamp_virtual_cts_skew_fraction(1.0), (1.0, false));
+        assert_eq!(clamp_virtual_cts_skew_fraction(0.1), (0.1, false));
+        assert_eq!(clamp_virtual_cts_skew_fraction(0.0), (0.0, false));
+        assert_eq!(clamp_virtual_cts_skew_fraction(-0.5), (0.0, true));
     }
 
     /// Rule (fmt `{}`): the shortest round-trip, exponent for small values.
