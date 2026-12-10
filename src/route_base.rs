@@ -729,9 +729,66 @@ pub fn inflation_budget(original_movable_area: i64, max_inflation_total: f32) ->
     f64::from(original_movable_area as f32 * max_inflation_total)
 }
 
+/// What `scaleInflationToBudget` does with a pass's ask.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum InflationRation {
+    /// The ask fits the pass's ration: the tiles keep their ratios.
+    Fits,
+    /// Over the ration: every inflated tile's excess over 1 is scaled by `scale`, so the pass adds
+    /// its ration, `allowed`.
+    Trim { scale: f64, allowed: f64 },
+}
+
+/// `scaleInflationToBudget`'s rule: a pass's ration is a sixth of the budget, or what is left of
+/// it when that is less; an ask (`wanted`, the area the pass would add) within it is kept, a larger
+/// one trimmed to it. With it, whether the budget is spent (the total so far plus what this pass
+/// adds reaches the budget).
+pub fn inflation_ration(budget: f64, spent: f64, wanted: f64) -> (InflationRation, bool) {
+    let allowed = (budget / 6.0).min(budget - spent);
+    if wanted <= 0.0 || wanted <= allowed {
+        return (InflationRation::Fits, spent + wanted >= budget);
+    }
+    (InflationRation::Trim { scale: 0.0f64.max(allowed / wanted), allowed }, spent + allowed >= budget)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Upstream rule (routability_driven_test InflationStaysWithinTheBudget, OpenROAD #12665): with
+    /// a 2 % budget and passes that each ask for about 5 % of the movable area (gcd's uncapped first
+    /// pass), every pass is trimmed to its ration, inflation happens (the first pass adds a sixth of
+    /// the budget), the total never passes the budget, and the loop is told the budget is spent once
+    /// the total reaches it. A small ask fits its ration untrimmed and does not spend the budget.
+    #[test]
+    fn inflation_stays_within_the_budget() {
+        let area = 1_000_000i64;
+        let budget = inflation_budget(area, 0.02);
+        let wanted = 0.05 * area as f64;
+        let mut spent = 0.0f64;
+        let mut first = None;
+        let mut done = false;
+        for _ in 0..20 {
+            let (ration, spent_all) = inflation_ration(budget, spent, wanted);
+            let InflationRation::Trim { scale, allowed } = ration else { panic!("a 5 % ask fits a 2 % budget's ration") };
+            assert!((scale * wanted - allowed).abs() <= 1e-6 * allowed.max(1.0), "the trim leaves the ration");
+            spent += allowed;
+            if first.is_none() {
+                first = Some(allowed);
+            }
+            assert!(spent <= budget * (1.0 + 1e-12), "spent {spent} of {budget}");
+            if spent_all {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "the budget is spent");
+        assert_eq!(first, Some(budget / 6.0));
+        let (small, spent_all) = inflation_ration(budget, 0.0, budget / 10.0);
+        assert_eq!(small, InflationRation::Fits);
+        assert!(!spent_all);
+        assert_eq!(inflation_ration(budget, 0.0, 0.0), (InflationRation::Fits, false));
+    }
 
     /// Upstream rule (`scaleInflationToBudget`): the budget is an int64 area times a float share,
     /// which C++ multiplies in float (the area converted to float first), then widens to double. A

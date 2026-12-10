@@ -4341,7 +4341,6 @@ impl Nesterov {
         }
         let budget = crate::route_base::inflation_budget(rb.original_movable_area, rb.vars.max_inflation_total);
         let spent = rb.total_inflation() as f64;
-        let allowed = (budget / 6.0).min(budget - spent);
         let mut wanted = 0.0f64;
         for nb in &self.nbs {
             for &gi in &nb.cells {
@@ -4357,14 +4356,13 @@ impl Nesterov {
                 wanted += area * (f64::from(ratio) - 1.0);
             }
         }
-        if wanted <= 0.0 || wanted <= allowed {
-            return spent + wanted >= budget;
+        let (ration, spent_all) = crate::route_base::inflation_ration(budget, spent, wanted);
+        if let crate::route_base::InflationRation::Trim { scale, allowed } = ration {
+            rb.scale_inflated(scale);
+            let (unspent, total) = (100.0 * (budget - spent - allowed) / rb.original_movable_area as f64, 100.0 * f64::from(rb.vars.max_inflation_total));
+            log.debug("GPL", "routability", 1, || format!("Routability inflation trimmed to {:.2}% of what this iteration asked for; {:.2}% of the {:.2}% budget still unspent.", 100.0 * scale, unspent, total));
         }
-        let scale = 0.0f64.max(allowed / wanted);
-        rb.scale_inflated(scale);
-        let (unspent, total) = (100.0 * (budget - spent - allowed) / rb.original_movable_area as f64, 100.0 * f64::from(rb.vars.max_inflation_total));
-        log.debug("GPL", "routability", 1, || format!("Routability inflation trimmed to {:.2}% of what this iteration asked for; {:.2}% of the {:.2}% budget still unspent.", 100.0 * scale, unspent, total));
-        spent + allowed >= budget
+        spent_all
     }
 
     /// `RouteBase::routability`: congestion measured; below the target routability ends. Else
