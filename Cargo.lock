@@ -565,7 +565,7 @@ dependencies = [
 
 [[package]]
 name = "vyges-ppl"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "serde_json",
  "vyges-events",
